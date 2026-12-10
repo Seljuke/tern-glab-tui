@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository guidance for coding agents working on `tern-glab-tui` (a native [Tern](https://tern.sh) plugin for GitLab merge requests).
+Repository guidance for coding agents working on `tern-glab-tui` (a native [Tern](https://stencil.so/tern) plugin for GitLab merge requests).
 
 ## Architecture & Layout
 

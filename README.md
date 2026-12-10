@@ -1,6 +1,6 @@
 # tern-glab-tui
 
-A native [Tern](https://tern.sh) terminal plugin for browsing, reviewing, and managing GitLab merge requests (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls.
+A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing, and managing GitLab merge requests (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls.
 
 ## Features
 
