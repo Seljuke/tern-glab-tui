@@ -512,22 +512,7 @@ function M.render_detail(state: any, _cx: any): { main: any, dock: any }
 				local ckey = if used_keys[base_key] then (base_key .. "_" .. tostring(idx)) else base_key
 				used_keys[ckey] = true
 				if meta.is_system then
-					local first = meta.first_note
-					local na = if type(first) == "table" and type(first.author) == "table"
-						then ("@" .. tostring(first.author.username or "system"))
-						else "system"
-					local body_txt = if type(first) == "table" then tostring(first.body or "") else ""
-					local age_txt = if type(first) == "table" then url.format_age(first.created_at, now_unix) else ""
-					table.insert(
-						children,
-						ui.node("row", { key = ckey, role = "glab.system-note", gap = "xs" }, {
-							ui.text({
-								ui.span(na .. " ", "muted"),
-								ui.span(body_txt, "muted"),
-								ui.span(if age_txt ~= "" then (" · " .. age_txt) else "", "muted"),
-							}),
-						})
-					)
+					table.insert(children, view_detail.render_system_note(ui, meta.first_note, ckey, idet.host, now_unix))
 				else
 					table.insert(
 						children,

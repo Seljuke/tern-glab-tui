@@ -280,6 +280,49 @@ class MockState:
                         }
                     ],
                 },
+                {
+                    "id": "disc_bot_1",
+                    "individual_note": True,
+                    "notes": [
+                        {
+                            "id": 9004,
+                            "type": None,
+                            "body": (
+                                '<h3><a href="https://gitlab.mock.local/alice/demo-repo/-/merge_requests/101">'
+                                '<img src="http://127.0.0.1:9/retrigger.svg?v=2" alt="Retrigger" />'
+                                "</a>Confidence Score: 5/5</h3>\n\n"
+                                "[![Build](http://127.0.0.1:9/badge.svg)]"
+                                "(https://gitlab.mock.local/alice/demo-repo/-/pipelines/8501)All checks passed."
+                            ),
+                            "author": {"id": 100, "username": "greptile_bot", "name": "Greptile Bot"},
+                            "created_at": "2026-12-10T13:00:00Z",
+                            "system": False,
+                            "resolvable": False,
+                            "resolved": False,
+                        }
+                    ],
+                },
+                {
+                    "id": "disc_sys_2",
+                    "individual_note": True,
+                    "notes": [
+                        {
+                            "id": 9005,
+                            "type": None,
+                            "body": (
+                                "added 2 commits\n\n"
+                                "<ul><li>aaaa1111...bbbb2222 - 1 commit from branch <code>main</code></li>"
+                                "<li>cccc3333 - feat: add tail cap</li></ul>\n\n"
+                                "[Compare with previous version](/alice/demo-repo/-/merge_requests/101/diffs?diff_id=9001)"
+                            ),
+                            "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                            "created_at": "2026-12-10T14:00:00Z",
+                            "system": True,
+                            "resolvable": False,
+                            "resolved": False,
+                        }
+                    ],
+                },
             ],
             (501, 102): [],
             (501, 103): [],
@@ -648,7 +691,7 @@ def make_handler(state: MockState):
                         },
                     )
                 return True
-            if path.endswith(".png"):
+            if path.endswith(".png") or path.endswith(".svg"):
                 with state.lock:
                     state.image_leak_hits += 1
                 self._send_text(200, "leaked")

@@ -294,19 +294,84 @@ local function trim(s: string): string
 	return (string.match(s, "^%s*(.-)%s*$") or "")
 end
 
-local function rewrite_line_images(line: string): string
-	-- Rewrite inline Markdown images: ![alt](url) or ![alt](<url> "title")
-	local out = string.gsub(line, "!%[([^%]]*)%]%(%s*(.-)%s*%)", function(alt: string, dest: string): string
-		local clean_alt = trim(alt)
-		local url_part = dest
-		if string.sub(dest, 1, 1) == "<" then
-			local inner = string.match(dest, "^<([^>]+)>")
-			if inner ~= nil then
-				url_part = inner
-			end
-		else
-			url_part = string.match(dest, "^([^%s]+)") or dest
+local function extract_html_attr(attrs: string, name_pat: string): string?
+	return string.match(attrs, name_pat .. '%s*=%s*"([^"]*)"')
+		or string.match(attrs, name_pat .. "%s*=%s*'([^']*)'")
+		or string.match(attrs, name_pat .. "%s*=%s*([^%s\"'>]+)")
+end
+
+local function extract_md_dest(dest: string): string
+	local d = trim(dest)
+	if string.sub(d, 1, 1) == "<" then
+		local inner = string.match(d, "^<([^>]+)>")
+		if inner ~= nil then
+			return inner
 		end
+	end
+	return string.match(d, "^([^%s]+)") or d
+end
+
+local function rewrite_line_images(line: string): string
+	local out = line
+
+	-- Normalize single-line HTML headings (e.g. <h3>...</h3> from review bots) into Markdown headings.
+	local h_lvl, h_inner = string.match(out, "^%s*<[Hh]([1-6])[^>]*>(.*)</[Hh]%1>%s*$")
+	if h_lvl ~= nil and h_inner ~= nil then
+		local lvl = tonumber(h_lvl) or 3
+		out = string.rep("#", math.clamp(lvl, 1, 6)) .. " " .. trim(h_inner)
+	end
+
+	-- 1) Rewrite Markdown linked images: [![alt](img)](href) -> [alt](href) (avoids nested links).
+	out = string.gsub(
+		out,
+		"%[%s*!%[([^%]]*)%]%(%s*[^%)]-%s*%)%s*%]%(%s*([^%)]-)%s*%)",
+		function(alt: string, href_raw: string): string
+			local clean_alt = trim(alt)
+			local href = extract_md_dest(href_raw)
+			local label = if clean_alt ~= "" then clean_alt else "image"
+			if href ~= "" then
+				return "[" .. label .. "](" .. href .. ")"
+			end
+			return "[" .. label .. "]"
+		end
+	)
+
+	-- 2) Rewrite HTML linked images: <a href="..."><img ...></a> -> [alt](href).
+	out = string.gsub(
+		out,
+		"<[Aa]%s+([^>]-)>%s*<[Ii][Mm][Gg]%s+([^>]-)/?>%s*</[Aa]>",
+		function(a_attrs: string, img_attrs: string): string
+			local href = extract_html_attr(a_attrs, "[Hh][Rr][Ee][Ff]")
+			local src = extract_html_attr(img_attrs, "[Ss][Rr][Cc]")
+			local alt = extract_html_attr(img_attrs, "[Aa][Ll][Tt]") or ""
+			local clean_alt = trim(alt)
+			local label = if clean_alt ~= "" then clean_alt else "image"
+			local target = if href ~= nil and href ~= "" then href else src
+			if target ~= nil and target ~= "" then
+				return "[" .. label .. "](" .. target .. ")"
+			end
+			return "[" .. label .. "]"
+		end
+	)
+	out = string.gsub(out, "(%]%([^%)]+%))([%w])", "%1 %2")
+	-- 3) Rewrite simple HTML links: <a href="...">text</a> -> [text](href).
+	out = string.gsub(
+		out,
+		"<[Aa]%s+([^>]-)>([^<]+)</[Aa]>",
+		function(a_attrs: string, text: string): string
+			local href = extract_html_attr(a_attrs, "[Hh][Rr][Ee][Ff]")
+			local clean_text = trim(text)
+			if href ~= nil and href ~= "" and clean_text ~= "" then
+				return "[" .. clean_text .. "](" .. href .. ")"
+			end
+			return text
+		end
+	)
+
+	-- 4) Rewrite bare inline Markdown images: ![alt](url) or ![alt](<url> "title")
+	out = string.gsub(out, "!%[([^%]]*)%]%(%s*(.-)%s*%)", function(alt: string, dest: string): string
+		local clean_alt = trim(alt)
+		local url_part = extract_md_dest(dest)
 		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
 		if url_part ~= "" then
 			return "[" .. label .. "](" .. url_part .. ")"
@@ -314,21 +379,17 @@ local function rewrite_line_images(line: string): string
 		return "[" .. label .. "]"
 	end)
 
-	-- Rewrite reference-style Markdown images: ![alt][ref] -> [image: alt][ref]
+	-- 5) Rewrite reference-style Markdown images: ![alt][ref] -> [image: alt][ref]
 	out = string.gsub(out, "!%[([^%]]*)%]%[([^%]]*)%]", function(alt: string, ref: string): string
 		local clean_alt = trim(alt)
 		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
 		return "[" .. label .. "][" .. ref .. "]"
 	end)
 
-	-- Rewrite HTML <img ...> tags case-insensitively.
+	-- 6) Rewrite bare HTML <img ...> tags case-insensitively.
 	out = string.gsub(out, "<[Ii][Mm][Gg]%s+([^>]-)/?>", function(attrs: string): string
-		local src = string.match(attrs, '[Ss][Rr][Cc]%s*=%s*"([^"]*)"')
-			or string.match(attrs, "[Ss][Rr][Cc]%s*=%s*'([^']*)'")
-			or string.match(attrs, "[Ss][Rr][Cc]%s*=%s*([^%s\"'>]+)")
-		local alt = string.match(attrs, '[Aa][Ll][Tt]%s*=%s*"([^"]*)"')
-			or string.match(attrs, "[Aa][Ll][Tt]%s*=%s*'([^']*)'")
-			or ""
+		local src = extract_html_attr(attrs, "[Ss][Rr][Cc]")
+		local alt = extract_html_attr(attrs, "[Aa][Ll][Tt]") or ""
 		local clean_alt = trim(alt)
 		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
 		if src ~= nil and src ~= "" then
@@ -377,6 +438,59 @@ function M.strip_remote_images(md: string?): string
 		table.insert(out, "")
 	end
 	return table.concat(out, "\n")
+end
+
+local function decode_html_entities(s: string): string
+	local out = string.gsub(s, "&lt;", "<")
+	out = string.gsub(out, "&gt;", ">")
+	out = string.gsub(out, "&quot;", '"')
+	out = string.gsub(out, "&#39;", "'")
+	out = string.gsub(out, "&apos;", "'")
+	out = string.gsub(out, "&amp;", "&")
+	return out
+end
+
+function M.format_system_note(raw: string?, host: string?): (string, boolean)
+	if type(raw) ~= "string" or raw == "" then
+		return "", false
+	end
+	local has_html = string.find(raw, "<[A-Za-z/]") ~= nil
+	local has_md = string.find(raw, "%[[^%]]+%]%(") ~= nil
+		or string.find(raw, "`", 1, true) ~= nil
+		or string.find(raw, "\n", 1, true) ~= nil
+
+	local s = string.gsub(raw, "\r\n", "\n")
+	s = string.gsub(s, "\r", "\n")
+	if has_html then
+		s = string.gsub(s, "<[Bb][Rr]%s*/?>", "\n")
+		s = string.gsub(s, "</?[UuOo][Ll][^>]*>", "\n")
+		s = string.gsub(s, "<[Ll][Ii][^>]*>(.-)</[Ll][Ii]>", function(inner: string): string
+			return "\n- " .. trim(inner)
+		end)
+		s = string.gsub(s, "<[Cc][Oo][Dd][Ee][^>]*>(.-)</[Cc][Oo][Dd][Ee]>", "`%1`")
+		s = string.gsub(s, "<[Ss][Tt][Rr][Oo][Nn][Gg][^>]*>(.-)</[Ss][Tt][Rr][Oo][Nn][Gg]>", "**%1**")
+		s = string.gsub(s, "<[Bb]>(.-)</[Bb]>", "**%1**")
+		s = string.gsub(s, "<[Ee][Mm][^>]*>(.-)</[Ee][Mm]>", "*%1*")
+		s = string.gsub(s, "<[Ii]>(.-)</[Ii]>", "*%1*")
+		s = string.gsub(s, "<[Pp][^>]*>(.-)</[Pp]>", "\n%1\n")
+		s = decode_html_entities(s)
+	end
+
+	s = M.strip_remote_images(s)
+
+	if type(host) == "string" and host ~= "" then
+		local canon = M.canonical_host(host)
+		if canon ~= nil then
+			s = string.gsub(s, "%[([^%]]+)%]%((/[^/%s%)][^%s%)]*)%)", function(label: string, rel_path: string): string
+				return "[" .. label .. "](https://" .. canon .. rel_path .. ")"
+			end)
+		end
+	end
+
+	s = string.gsub(s, "\n\n\n+", "\n\n")
+	s = trim(s)
+	local is_rich = has_html or has_md or string.find(s, "\n", 1, true) ~= nil
+	return s, is_rich
 end
 
 function M.parse_iso_utc(iso_str: string?): number?

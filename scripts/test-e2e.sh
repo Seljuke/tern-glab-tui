@@ -332,17 +332,32 @@ wait_expect "Introduces rolling 512 KiB tail"
 wait_expect "Looks good overall"
 wait_expect "image: leak"
 wait_expect "image: status-badge"
+wait_expect "Confidence Score: 5/5"
+wait_expect "All checks passed."
+bot_txt=$(ctl tree "[data-id='main.tab_overview.disc_disc_bot_1'] *" 2>/dev/null | jq -r '[.nodes[]?.text // empty] | join(" ")')
+echo "$bot_txt" | grep -q "Retrigger" || fail "bot comment missing Retrigger link: $bot_txt"
+if echo "$bot_txt" | grep -qE '(\[image:|<h3>|\[!\[)'; then
+	fail "bot comment leaked raw image/HTML syntax: $bot_txt"
+fi
 stats=$(mock_api GET /__stats)
 [ "$(echo "$stats" | jq -r '.image_leak_hits')" = "0" ] || fail "remote image was fetched!"
 # Verify Markdown run=false (no Run code block button inside desc_card)
 run_cnt=$(ctl tree "[data-id='main.tab_overview.desc_card'] .code-run" 2>/dev/null | jq -r '.count // 0')
 [ "$run_cnt" = "0" ] || fail "untrusted MR markdown rendered a Run button!"
-# System notes toggle (s)
+# System notes toggle (s) + formatted HTML/relative-link push system note verification
 ctl key s >/dev/null
 wait_expect "assigned to @alice"
-ctl key s >/dev/null
+wait_expect "added 2 commits"
+wait_expect "Compare with previous version"
+sys_txt=$(ctl tree "[data-id='main.tab_overview.disc_disc_sys_2'] *" 2>/dev/null | jq -r '[.nodes[]?.text // empty] | join(" ")')
+echo "$sys_txt" | grep -q "feat: add tail cap" || fail "system note missing commit entry: $sys_txt"
+if echo "$sys_txt" | grep -qE '(<ul>|<li>|<code>|\[Compare with previous version\])'; then
+	fail "system note leaked raw HTML or Markdown syntax: $sys_txt"
+fi
+wait_selector "[data-id='main.tab_overview.disc_disc_sys_2'] a[href*='https://gitlab.mock.local/alice/demo-repo/-/merge_requests/101/diffs']"
 take_shot "02-mr-overview"
-pass "MR !101 Overview rendered safely (images neutralized, run=false, system notes toggled)"
+ctl key s >/dev/null
+pass "MR !101 Overview rendered safely (linked badges, HTML/relative-link system notes, images neutralized, run=false)"
 
 # Scenario 5: Approve & Unapprove, UTF-16 emoji comment + undo, reply, resolve & unresolve
 ctl key a >/dev/null

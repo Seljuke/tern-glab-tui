@@ -196,6 +196,51 @@ function M.render_discussion_card(
 		["end"] = end_id,
 	}, card_children)
 end
+
+function M.render_system_note(ui: any, first: any, ckey: string, host: string?, now_unix: number): any
+	local na = if type(first) == "table" and type(first.author) == "table"
+		then ("@" .. tostring(first.author.username or "system"))
+		else "system"
+	local body_txt = if type(first) == "table" then tostring(first.body or "") else ""
+	local age_txt = if type(first) == "table" then url.format_age(first.created_at, now_unix) else ""
+	local age_suffix = if age_txt ~= "" then (" · " .. age_txt) else ""
+	local formatted, is_rich = url.format_system_note(body_txt, host)
+
+	if not is_rich then
+		return ui.node("row", { key = ckey, role = "glab.system-note", gap = "xs" }, {
+			ui.text({
+				ui.span(na .. " ", "muted"),
+				ui.span(formatted, "muted"),
+				ui.span(age_suffix, "muted"),
+			}),
+		})
+	end
+
+	local nl = string.find(formatted, "\n", 1, true)
+	if nl ~= nil then
+		local first_line = string.sub(formatted, 1, nl - 1)
+		local rest = string.match(string.sub(formatted, nl + 1), "^%s*(.-)%s*$") or ""
+		local col_children: { any } = {
+			ui.text({
+				ui.span(na .. " ", "muted"),
+				ui.span(first_line, "muted"),
+				ui.span(age_suffix, "muted"),
+			}),
+		}
+		if rest ~= "" then
+			local md_node = ui.md(rest, { run = false })
+			md_node.p = md_node.p or {}
+			md_node.p.key = "md"
+			table.insert(col_children, md_node)
+		end
+		return ui.node("col", { key = ckey, role = "glab.system-note", gap = "xs" }, col_children)
+	end
+
+	local md_node = ui.md(na .. " " .. formatted .. age_suffix, { run = false })
+	md_node.p = md_node.p or {}
+	md_node.p.key = "md"
+	return ui.node("col", { key = ckey, role = "glab.system-note", gap = "xs" }, { md_node })
+end
 local render_discussion_card = M.render_discussion_card
 
 local function render_overview_tab(ui: any, state: any, d: any, mr: any, now_unix: number): any
@@ -368,22 +413,7 @@ local function render_overview_tab(ui: any, state: any, d: any, mr: any, now_uni
 				local ckey = if used_keys[base_key] then (base_key .. "_" .. tostring(idx)) else base_key
 				used_keys[ckey] = true
 				if meta.is_system then
-					local first = meta.first_note
-					local na = if type(first) == "table" and type(first.author) == "table"
-						then ("@" .. tostring(first.author.username or "system"))
-						else "system"
-					local body_txt = if type(first) == "table" then tostring(first.body or "") else ""
-					local age_txt = if type(first) == "table" then url.format_age(first.created_at, now_unix) else ""
-					table.insert(
-						children,
-						ui.node("row", { key = ckey, role = "glab.system-note", gap = "xs" }, {
-							ui.text({
-								ui.span(na .. " ", "muted"),
-								ui.span(body_txt, "muted"),
-								ui.span(if age_txt ~= "" then (" · " .. age_txt) else "", "muted"),
-							}),
-						})
-					)
+					table.insert(children, M.render_system_note(ui, meta.first_note, ckey, d.host, now_unix))
 				else
 					table.insert(
 						children,
