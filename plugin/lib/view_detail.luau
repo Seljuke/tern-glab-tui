@@ -10,10 +10,11 @@ local M = {}
 local MAX_ALL_FILES_COUNT = 100
 local MAX_ALL_FILES_BYTES = 524288 -- 512 KiB cumulative rendered diff bytes cap
 
-local function sanitize_key(raw: any): string
+function M.sanitize_key(raw: any): string
 	local s = tostring(raw or "item")
 	return (string.gsub(s, "[^A-Za-z0-9_%-]", "_"))
 end
+local sanitize_key = M.sanitize_key
 
 local function pipeline_status_tone(status: string?): string
 	if status == "success" then
@@ -30,7 +31,7 @@ local function pipeline_status_tone(status: string?): string
 	return "muted"
 end
 
-local function safe_user_list(users: any): string
+function M.safe_user_list(users: any): string
 	if type(users) ~= "table" or #users == 0 then
 		return "None"
 	end
@@ -49,6 +50,7 @@ local function safe_user_list(users: any): string
 	end
 	return table.concat(names, ", ")
 end
+local safe_user_list = M.safe_user_list
 
 local function is_binary_diff(file: any): boolean
 	if type(file) ~= "table" then
@@ -61,7 +63,7 @@ local function is_binary_diff(file: any): boolean
 	return string.find(d, "Binary files ", 1, true) ~= nil or string.find(d, "GIT binary patch", 1, true) ~= nil
 end
 
-local function render_discussion_card(
+function M.render_discussion_card(
 	ui: any,
 	disc: any,
 	parent_id: string,
@@ -69,7 +71,8 @@ local function render_discussion_card(
 	now_unix: number,
 	mutating: any,
 	show_jump_badge: boolean,
-	role_override: string?
+	role_override: string?,
+	allow_resolve: boolean?
 ): any
 	local meta = state_mod.discussion_meta(disc)
 	local notes = if type(disc.notes) == "table" then disc.notes else {}
@@ -131,7 +134,7 @@ local function render_discussion_card(
 		)
 	end
 
-	if meta.is_resolvable and type(disc.id) == "string" then
+	if allow_resolve ~= false and meta.is_resolvable and type(disc.id) == "string" then
 		local is_busy = mutating ~= nil and mutating.kind == "resolve_discussion" and mutating.target_key == disc.id
 		table.insert(
 			end_buttons,
@@ -193,6 +196,7 @@ local function render_discussion_card(
 		["end"] = end_id,
 	}, card_children)
 end
+local render_discussion_card = M.render_discussion_card
 
 local function render_overview_tab(ui: any, state: any, d: any, mr: any, now_unix: number): any
 	local children: { any } = {}
@@ -969,15 +973,18 @@ local function render_pipelines_tab(ui: any, state: any, d: any, now_unix: numbe
 		local rows = table.create(#jobs)
 		for i, j in jobs do
 			local st = tostring(j.status or "")
+			local action_cell: any = if st == "manual"
+				then { button = { text = "Play", act = "play_job", icon = "play", variant = "primary" } }
+				else { button = { text = "Log", act = "view_log", icon = "terminal" } }
 			rows[i] = {
 				id = tostring(j.id),
-				menu = { "View log", "Retry job", "Cancel job" },
+				menu = { "View log", "Play job", "Retry job", "Cancel job" },
 				cells = {
 					stage = tostring(j.stage or ""),
 					name = tostring(j.name or ""),
 					status = { text = st, dot = pipeline_status_tone(st) },
 					duration = url.format_duration(j.duration),
-					action = { button = { text = "Log", act = "view_log", icon = "terminal" } },
+					action = action_cell,
 				},
 			}
 		end

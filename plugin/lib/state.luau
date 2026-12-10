@@ -10,14 +10,35 @@ local M = {}
 local MAX_UNDO = 50
 
 M.IDS = {
-	-- List view
+	-- Shared list chrome
+	SECTION_TABS = "main.section_tabs",
+
+	-- MR list view
 	LIST_SEARCH = "main.toolbar.list_search",
 	STATE_TABS = "main.toolbar.state_tabs",
 	SCOPE_TABS = "main.toolbar.scope_tabs",
 	MR_TABLE = "main.mr_table",
 	MR_PAGER = "main.mr_pager",
 
-	-- Detail view
+	-- Repo Pipelines list & detail
+	PIPE_STATUS_TABS = "main.pipe_toolbar.pipe_status_tabs",
+	PIPE_SOURCE_SELECT = "main.pipe_toolbar.pipe_source_select",
+	PIPE_REF_INPUT = "main.pipe_toolbar.pipe_ref_input",
+	PIPE_TABLE = "main.pipe_table",
+	PIPE_PAGER = "main.pipe_pager",
+	PIPE_DETAIL_CRUMB = "main.pipe_nav.crumb",
+	PIPE_DETAIL_JOBS_TABLE = "main.pipe_jobs_table",
+
+	-- Issues list & detail
+	ISSUE_STATE_TABS = "main.issue_toolbar.issue_state_tabs",
+	ISSUE_SCOPE_TABS = "main.issue_toolbar.issue_scope_tabs",
+	ISSUE_SEARCH = "main.issue_toolbar.issue_search",
+	ISSUE_TABLE = "main.issue_table",
+	ISSUE_PAGER = "main.issue_pager",
+	ISSUE_CRUMB = "main.issue_nav.crumb",
+	ISSUE_SYS_SWITCH = "main.issue_disc_bar.sys_switch",
+
+	-- MR detail view
 	DETAIL_CRUMB = "main.nav.crumb",
 	DETAIL_TABS = "main.detail_tabs",
 	SYS_SWITCH = "main.tab_overview.disc_bar.sys_switch",
@@ -40,6 +61,11 @@ M.IDS = {
 	MERGE_SQUASH_SW = "layer.merge.squash_sw",
 	MERGE_DELETE_SW = "layer.merge.delete_sw",
 	MERGE_AUTOMERGE_SW = "layer.merge.automerge_sw",
+	RUN_PIPE_REF = "layer.run_pipeline.ref_input",
+	RUN_PIPE_VARS = "layer.run_pipeline.vars_body",
+	CREATE_ISSUE_TITLE = "layer.create_issue.title_input",
+	CREATE_ISSUE_LABELS = "layer.create_issue.labels_input",
+	CREATE_ISSUE_BODY = "layer.create_issue.body",
 	SWITCHER_INPUT = "layer.switcher.input",
 	SWITCHER_ITEMS = "layer.switcher.items",
 	SETTINGS_HOST_SELECT = "layer.settings.host_select",
@@ -81,9 +107,14 @@ export type ContextSpec = {
 export type Intent = {
 	handled: boolean?,
 	focus_node: (string | false)?,
+	fetch_active_list: boolean?,
 	fetch_list: boolean?,
 	fetch_detail: boolean?,
 	fetch_section: string?,
+	fetch_pipe_list: boolean?,
+	fetch_pipe_detail: boolean?,
+	fetch_issue_list: boolean?,
+	fetch_issue_detail: boolean?,
 	fetch_job_log: {
 		project_id: number | string,
 		job_id: number,
@@ -140,6 +171,80 @@ function M.mr_key(mr: any): string
 	return tostring(mr.project_id or 0) .. ":" .. tostring(mr.iid or 0)
 end
 
+function M.issue_key(issue: any): string
+	return tostring(issue.project_id or 0) .. ":" .. tostring(issue.iid or 0)
+end
+
+function M.is_pipeline_cancelable(status: string?): boolean
+	return status == "running"
+		or status == "pending"
+		or status == "created"
+		or status == "waiting_for_resource"
+		or status == "preparing"
+end
+
+function M.ordered_jobs(jobs: { any }?): { any }
+	if type(jobs) ~= "table" or #jobs == 0 then
+		return {}
+	end
+	local stage_order: { string } = {}
+	local buckets: { [string]: { any } } = {}
+	for _, j in jobs do
+		local st = tostring(j.stage or "")
+		if buckets[st] == nil then
+			buckets[st] = {}
+			table.insert(stage_order, st)
+		end
+		table.insert(buckets[st], j)
+	end
+	local out: { any } = {}
+	for _, st in stage_order do
+		local list = buckets[st]
+		table.sort(list, function(a, b)
+			return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+		end)
+		for _, j in list do
+			table.insert(out, j)
+		end
+	end
+	return out
+end
+
+function M.parse_pipeline_vars(raw: string?): ({ { key: string, value: string } }?, string?)
+	if type(raw) ~= "string" or raw == "" then
+		return {}, nil
+	end
+	local vars: { { key: string, value: string } } = {}
+	local line_no = 0
+	local i = 1
+	local n = #raw
+	while i <= n + 1 do
+		local nl = string.find(raw, "\n", i, true)
+		local line: string
+		if nl ~= nil then
+			line = string.sub(raw, i, nl - 1)
+			i = nl + 1
+		else
+			if i > n then
+				break
+			end
+			line = string.sub(raw, i)
+			i = n + 2
+		end
+		line_no += 1
+		line = string.gsub(line, "\r$", "")
+		local trimmed = trim(line)
+		if trimmed ~= "" and string.sub(trimmed, 1, 1) ~= "#" then
+			local k, v = string.match(line, "^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+			if k == nil or v == nil then
+				return nil, "Invalid variable on line " .. tostring(line_no) .. " (expected KEY=VALUE)"
+			end
+			table.insert(vars, { key = k, value = v })
+		end
+	end
+	return vars, nil
+end
+
 function M.file_key(file: any): string
 	return tostring(file.old_path or "") .. "->" .. tostring(file.new_path or "")
 end
@@ -178,6 +283,32 @@ function M.new_detail(host: string, project_path: string, iid: number, project_i
 	}
 end
 
+function M.new_pipeline_detail(host: string, project_path: string, pipeline_id: number, project_id: number?): any
+	return {
+		host = host,
+		project_id = project_id,
+		project_path = project_path,
+		pipeline_id = pipeline_id,
+		pipeline = M.new_section(),
+		jobs = M.new_section(),
+		selected_job_id = nil,
+		pending_job_id = nil,
+	}
+end
+
+function M.new_issue_detail(host: string, project_path: string, iid: number, project_id: number?): any
+	return {
+		host = host,
+		project_id = project_id,
+		project_path = project_path,
+		iid = iid,
+		issue = M.new_section(),
+		discussions = M.new_section(),
+		show_system_notes = false,
+		drafts = {},
+	}
+end
+
 function M.new_state(pane: number, cwd: string?, host: string?, prefs: { [string]: any }?): any
 	local p = prefs or {}
 	local diff_mode = p.diff_mode
@@ -197,6 +328,7 @@ function M.new_state(pane: number, cwd: string?, host: string?, prefs: { [string
 		server_version = nil,
 		user = nil,
 		context = { kind = "global", path = nil, project_id = nil },
+		view_section = "mrs",
 		page_mode = "list",
 		stopped = false,
 
@@ -211,6 +343,18 @@ function M.new_state(pane: number, cwd: string?, host: string?, prefs: { [string
 			commits = 0,
 			pipelines = 0,
 			jobs = 0,
+		},
+		pipe_list_req_id = 0,
+		pipe_detail_req_id = 0,
+		pipe_section_req_ids = {
+			pipeline = 0,
+			jobs = 0,
+		},
+		issue_list_req_id = 0,
+		issue_detail_req_id = 0,
+		issue_section_req_ids = {
+			issue = 0,
+			discussions = 0,
 		},
 		log_req_id = 0,
 		switcher_req_id = 0,
@@ -232,6 +376,41 @@ function M.new_state(pane: number, cwd: string?, host: string?, prefs: { [string
 		list_loading = false,
 		list_error = nil,
 
+		repo_pipelines = {
+			status_filter = "all",
+			source_select = M.new_select("all", false),
+			ref_field = M.new_field(""),
+			ref_submitted = "",
+			page = 1,
+			next_page = nil,
+			prev_page = nil,
+			total = nil,
+			total_pages = nil,
+			items = {},
+			selected_id = nil,
+			loading = false,
+			error = nil,
+		},
+		pipeline_detail = nil,
+
+		issues = {
+			state_filter = "opened",
+			scope_filter = "all",
+			search = M.new_field(""),
+			search_submitted = "",
+			sort = { col = "updated", dir = "desc" },
+			page = 1,
+			next_page = nil,
+			prev_page = nil,
+			total = nil,
+			total_pages = nil,
+			items = {},
+			selected_key = nil,
+			loading = false,
+			error = nil,
+		},
+		issue_detail = nil,
+
 		detail = nil,
 		mutating = nil,
 
@@ -251,13 +430,31 @@ end
 
 function M.serialize_saved(state: any): { [string]: any }
 	local open_mr: { [string]: any }? = nil
-	if state.page_mode == "detail" and state.detail ~= nil then
+	if state.page_mode == "mr_detail" and state.detail ~= nil then
 		open_mr = {
 			host = state.detail.host,
 			project_id = state.detail.project_id,
 			project_path = state.detail.project_path,
 			iid = state.detail.iid,
 			tab = state.detail.tab,
+		}
+	end
+	local open_pipeline: { [string]: any }? = nil
+	if state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil then
+		open_pipeline = {
+			host = state.pipeline_detail.host,
+			project_id = state.pipeline_detail.project_id,
+			project_path = state.pipeline_detail.project_path,
+			pipeline_id = state.pipeline_detail.pipeline_id,
+		}
+	end
+	local open_issue: { [string]: any }? = nil
+	if state.page_mode == "issue_detail" and state.issue_detail ~= nil then
+		open_issue = {
+			host = state.issue_detail.host,
+			project_id = state.issue_detail.project_id,
+			project_path = state.issue_detail.project_path,
+			iid = state.issue_detail.iid,
 		}
 	end
 	return {
@@ -267,6 +464,7 @@ function M.serialize_saved(state: any): { [string]: any }
 			path = state.context.path,
 			project_id = state.context.project_id,
 		},
+		view_section = state.view_section,
 		state_filter = state.state_filter,
 		scope_filter = state.scope_filter,
 		search_submitted = state.search_submitted,
@@ -277,6 +475,8 @@ function M.serialize_saved(state: any): { [string]: any }
 		show_system_notes = state.show_system_notes_default,
 		refresh_secs = state.refresh_secs,
 		open_mr = open_mr,
+		open_pipeline = open_pipeline,
+		open_issue = open_issue,
 	}
 end
 
@@ -583,13 +783,20 @@ local function pop_undo(field: TextField): boolean
 	return false
 end
 
+local function get_draft_store(state: any, ov: any): { [string]: any }?
+	if ov ~= nil and ov.target_kind == "issue" then
+		return if state.issue_detail ~= nil then state.issue_detail.drafts else nil
+	end
+	return if state.detail ~= nil then state.detail.drafts else nil
+end
+
 local function sync_overlay_draft(state: any)
 	local ov = state.overlay
-	local d = state.detail
-	if ov == nil or d == nil or ov.draft_key == nil or ov.field == nil then
+	local drafts = get_draft_store(state, ov)
+	if ov == nil or drafts == nil or ov.draft_key == nil or ov.field == nil then
 		return
 	end
-	d.drafts[ov.draft_key] = {
+	drafts[ov.draft_key] = {
 		text = ov.field.text,
 		cursor = ov.field.cursor,
 	}
@@ -597,11 +804,11 @@ end
 
 local function clear_overlay_draft(state: any)
 	local ov = state.overlay
-	local d = state.detail
-	if ov == nil or d == nil or ov.draft_key == nil then
+	local drafts = get_draft_store(state, ov)
+	if ov == nil or drafts == nil or ov.draft_key == nil then
 		return
 	end
-	d.drafts[ov.draft_key] = nil
+	drafts[ov.draft_key] = nil
 end
 
 local function get_open_select(state: any): {
@@ -677,7 +884,30 @@ local function get_open_select(state: any): {
 		return nil
 	end
 
-	if state.page_mode == "detail" and state.detail ~= nil and state.detail.tab == "pipelines" then
+	if state.page_mode == "list" and state.view_section == "pipelines" and state.repo_pipelines.source_select.open then
+		local rp = state.repo_pipelines
+		return {
+			id = M.IDS.PIPE_SOURCE_SELECT,
+			sel = rp.source_select,
+			options = {
+				{ value = "all", label = "All sources" },
+				{ value = "push", label = "Push" },
+				{ value = "merge_request_event", label = "Merge request" },
+				{ value = "schedule", label = "Schedule" },
+				{ value = "web", label = "Web" },
+				{ value = "trigger", label = "Trigger" },
+				{ value = "api", label = "API" },
+			},
+			on_commit = function(v: string): Intent
+				rp.source_select.value = v
+				rp.source_select.open = false
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			end,
+		}
+	end
+
+	if state.page_mode == "mr_detail" and state.detail ~= nil and state.detail.tab == "pipelines" then
 		local d = state.detail
 		if d.pipeline_select.open then
 			local opts = {}
@@ -733,9 +963,33 @@ local function close_all_selects(state: any)
 	if state.detail ~= nil and state.detail.pipeline_select ~= nil then
 		state.detail.pipeline_select.open = false
 	end
+	if state.repo_pipelines ~= nil and state.repo_pipelines.source_select ~= nil then
+		state.repo_pipelines.source_select.open = false
+	end
 end
 
 function M.open_comment_overlay(state: any): Intent
+	if state.page_mode == "issue_detail" then
+		local idet = state.issue_detail
+		if idet == nil or idet.issue.status ~= "ok" or idet.issue.data == nil then
+			return { handled = false }
+		end
+		local draft = idet.drafts["comment"]
+		local field = M.new_field(if draft ~= nil then draft.text else "")
+		if draft ~= nil then
+			field.cursor = math.min(draft.cursor, utf16.len(field.text))
+		end
+		state.overlay = {
+			kind = "comment",
+			target_kind = "issue",
+			draft_key = "comment",
+			field = field,
+			project_id = idet.project_id or idet.issue.data.project_id or idet.project_path,
+			iid = idet.iid,
+		}
+		state.focused_field = M.IDS.COMMENT_BODY
+		return { handled = true, focus_node = M.IDS.COMMENT_BODY }
+	end
 	local d = state.detail
 	if d == nil or d.mr.status ~= "ok" or d.mr.data == nil then
 		return { handled = false }
@@ -747,6 +1001,7 @@ function M.open_comment_overlay(state: any): Intent
 	end
 	state.overlay = {
 		kind = "comment",
+		target_kind = "mr",
 		draft_key = "comment",
 		field = field,
 		project_id = d.project_id or d.mr.data.project_id,
@@ -757,6 +1012,30 @@ function M.open_comment_overlay(state: any): Intent
 end
 
 function M.open_reply_overlay(state: any, discussion_id: string, author_hint: string?): Intent
+	if state.page_mode == "issue_detail" then
+		local idet = state.issue_detail
+		if idet == nil or idet.issue.status ~= "ok" or idet.issue.data == nil then
+			return { handled = false }
+		end
+		local draft_key = "reply:" .. discussion_id
+		local draft = idet.drafts[draft_key]
+		local field = M.new_field(if draft ~= nil then draft.text else "")
+		if draft ~= nil then
+			field.cursor = math.min(draft.cursor, utf16.len(field.text))
+		end
+		state.overlay = {
+			kind = "reply",
+			target_kind = "issue",
+			draft_key = draft_key,
+			discussion_id = discussion_id,
+			author_hint = author_hint,
+			field = field,
+			project_id = idet.project_id or idet.issue.data.project_id or idet.project_path,
+			iid = idet.iid,
+		}
+		state.focused_field = M.IDS.REPLY_BODY
+		return { handled = true, focus_node = M.IDS.REPLY_BODY }
+	end
 	local d = state.detail
 	if d == nil or d.mr.status ~= "ok" or d.mr.data == nil then
 		return { handled = false }
@@ -769,6 +1048,7 @@ function M.open_reply_overlay(state: any, discussion_id: string, author_hint: st
 	end
 	state.overlay = {
 		kind = "reply",
+		target_kind = "mr",
 		draft_key = draft_key,
 		discussion_id = discussion_id,
 		author_hint = author_hint,
@@ -905,6 +1185,100 @@ function M.open_confirm_close_reopen(state: any): Intent
 	return { handled = true, focus_node = false }
 end
 
+function M.open_confirm_close_reopen_issue(state: any): Intent
+	local idet = state.issue_detail
+	if idet == nil or idet.issue.status ~= "ok" or idet.issue.data == nil then
+		return { handled = false }
+	end
+	local iss = idet.issue.data
+	local is_closed = iss.state == "closed"
+	state.overlay = {
+		kind = "confirm",
+		action = if is_closed then "reopen_issue" else "close_issue",
+		title = if is_closed then ("Reopen #" .. tostring(idet.iid) .. "?") else ("Close #" .. tostring(idet.iid) .. "?"),
+		message = tostring(iss.title or ""),
+		confirm_label = if is_closed then "Reopen Issue" else "Close Issue",
+		danger = not is_closed,
+		project_id = idet.project_id or iss.project_id or idet.project_path,
+		iid = idet.iid,
+	}
+	state.focused_field = nil
+	return { handled = true, focus_node = false }
+end
+
+function M.open_confirm_cancel_pipeline(state: any, pipe_override: any?): Intent
+	local pipe: any = pipe_override
+	local proj_ref: (number | string)? = nil
+	local pid: number? = nil
+	if pipe ~= nil then
+		pid = pipe.id
+		proj_ref = pipe.project_id or state.context.project_id or state.context.path
+	elseif state.pipeline_detail ~= nil and state.pipeline_detail.pipeline.status == "ok" and state.pipeline_detail.pipeline.data ~= nil then
+		pipe = state.pipeline_detail.pipeline.data
+		pid = state.pipeline_detail.pipeline_id
+		proj_ref = state.pipeline_detail.project_id or pipe.project_id or state.pipeline_detail.project_path
+	end
+	if pipe == nil or pid == nil or proj_ref == nil then
+		return { handled = false }
+	end
+	if not M.is_pipeline_cancelable(pipe.status) then
+		return {
+			handled = true,
+			toast = { level = "info", text = "Pipeline #" .. tostring(pid) .. " is not running." },
+		}
+	end
+	state.overlay = {
+		kind = "confirm",
+		action = "cancel_pipeline",
+		title = "Cancel pipeline #" .. tostring(pid) .. "?",
+		message = "Ref " .. tostring(pipe.ref or "") .. " (" .. tostring(pipe.status or "") .. ")",
+		confirm_label = "Cancel Pipeline",
+		danger = true,
+		project_id = proj_ref,
+		pipeline_id = pid,
+	}
+	state.focused_field = nil
+	return { handled = true, focus_node = false }
+end
+
+function M.open_run_pipeline_overlay(state: any): Intent
+	if state.context.kind ~= "project" then
+		return {
+			handled = true,
+			toast = { level = "info", text = "Select a project to run a pipeline." },
+		}
+	end
+	local default_ref = if state.repo_pipelines.ref_submitted ~= "" then state.repo_pipelines.ref_submitted else "main"
+	state.overlay = {
+		kind = "run_pipeline",
+		project_ref = state.context.project_id or state.context.path,
+		project_path = state.context.path or "",
+		ref_field = M.new_field(default_ref),
+		vars_field = M.new_field(""),
+	}
+	state.focused_field = M.IDS.RUN_PIPE_REF
+	return { handled = true, focus_node = M.IDS.RUN_PIPE_REF }
+end
+
+function M.open_create_issue_overlay(state: any): Intent
+	if state.context.kind ~= "project" then
+		return {
+			handled = true,
+			toast = { level = "info", text = "Select a project to create an issue." },
+		}
+	end
+	state.overlay = {
+		kind = "create_issue",
+		project_ref = state.context.project_id or state.context.path,
+		project_path = state.context.path or "",
+		title_field = M.new_field(""),
+		labels_field = M.new_field(""),
+		body_field = M.new_field(""),
+	}
+	state.focused_field = M.IDS.CREATE_ISSUE_TITLE
+	return { handled = true, focus_node = M.IDS.CREATE_ISSUE_TITLE }
+end
+
 function M.open_switcher_overlay(state: any): Intent
 	state.overlay = {
 		kind = "switcher",
@@ -936,14 +1310,17 @@ function M.open_settings_overlay(state: any): Intent
 	return { handled = true, focus_node = false }
 end
 
-function M.open_job_log_overlay(state: any, job: any): Intent
-	local d = state.detail
-	if d == nil or type(job) ~= "table" then
+function M.open_job_log_overlay(state: any, job: any, project_ref_override: (number | string)?): Intent
+	if type(job) ~= "table" then
 		return { handled = false }
 	end
-	local job_proj = (type(job.pipeline) == "table" and job.pipeline.project_id)
-		or d.selected_pipeline_project_id
-		or d.project_id
+	local job_proj = project_ref_override
+		or (type(job.pipeline) == "table" and job.pipeline.project_id)
+		or (state.pipeline_detail ~= nil and (state.pipeline_detail.project_id or state.pipeline_detail.project_path))
+		or (state.detail ~= nil and (state.detail.selected_pipeline_project_id or state.detail.project_id or state.detail.project_path))
+	if job_proj == nil then
+		return { handled = false }
+	end
 	state.overlay = {
 		kind = "job_log",
 		project_id = job_proj,
@@ -988,7 +1365,7 @@ local function submit_overlay(state: any): Intent
 		return {
 			handled = true,
 			mutate = {
-				kind = "comment",
+				kind = if ov.target_kind == "issue" then "issue_comment" else "comment",
 				project_id = ov.project_id,
 				iid = ov.iid,
 				body = body,
@@ -1002,7 +1379,7 @@ local function submit_overlay(state: any): Intent
 		return {
 			handled = true,
 			mutate = {
-				kind = "reply",
+				kind = if ov.target_kind == "issue" then "issue_reply" else "reply",
 				project_id = ov.project_id,
 				iid = ov.iid,
 				discussion_id = ov.discussion_id,
@@ -1070,6 +1447,44 @@ local function submit_overlay(state: any): Intent
 				kind = ov.action,
 				project_id = ov.project_id,
 				iid = ov.iid,
+				pipeline_id = ov.pipeline_id,
+			},
+		}
+	elseif ov.kind == "run_pipeline" then
+		local ref_name = trim(ov.ref_field.text)
+		if ref_name == "" then
+			return { handled = true, toast = { level = "info", text = "Branch or tag ref is required." } }
+		end
+		local vars, verr = M.parse_pipeline_vars(ov.vars_field.text)
+		if verr ~= nil then
+			return { handled = true, toast = { level = "error", text = verr } }
+		end
+		return {
+			handled = true,
+			mutate = {
+				kind = "create_pipeline",
+				project_ref = ov.project_ref,
+				project_path = ov.project_path,
+				ref = ref_name,
+				variables = vars or {},
+			},
+		}
+	elseif ov.kind == "create_issue" then
+		local title = trim(ov.title_field.text)
+		if title == "" then
+			return { handled = true, toast = { level = "info", text = "Issue title is required." } }
+		end
+		return {
+			handled = true,
+			mutate = {
+				kind = "create_issue",
+				project_ref = ov.project_ref,
+				project_path = ov.project_path,
+				fields = {
+					title = title,
+					labels = trim(ov.labels_field.text),
+					description = trim(ov.body_field.text),
+				},
 			},
 		}
 	elseif ov.kind == "settings" then
@@ -1080,6 +1495,9 @@ local function submit_overlay(state: any): Intent
 		state.show_system_notes_default = ov.show_system_notes == true
 		if state.detail ~= nil then
 			state.detail.show_system_notes = state.show_system_notes_default
+		end
+		if state.issue_detail ~= nil then
+			state.issue_detail.show_system_notes = state.show_system_notes_default
 		end
 		local rsecs = tonumber(ov.refresh_select.value)
 		if rsecs ~= nil then
@@ -1126,8 +1544,18 @@ local function activate_switcher_item(state: any, item_id: string?): Intent
 	state.focused_field = nil
 	state.page_mode = "list"
 	state.detail = nil
+	state.pipeline_detail = nil
+	state.issue_detail = nil
 	state.page = 1
 	state.selected_mr_key = nil
+	state.repo_pipelines.page = 1
+	state.repo_pipelines.selected_id = nil
+	state.repo_pipelines.items = {}
+	state.repo_pipelines.error = nil
+	state.issues.page = 1
+	state.issues.selected_key = nil
+	state.issues.items = {}
+	state.issues.error = nil
 	if chosen.kind == "global" then
 		state.context = { kind = "global", path = nil, project_id = nil }
 		if state.scope_filter == "all" then
@@ -1143,7 +1571,7 @@ local function activate_switcher_item(state: any, item_id: string?): Intent
 	return {
 		handled = true,
 		focus_node = false,
-		fetch_list = true,
+		fetch_active_list = true,
 	}
 end
 
@@ -1152,7 +1580,7 @@ local function open_mr_from_list(state: any, mr: any): Intent
 		return { handled = false }
 	end
 	local proj_path = url.extract_project_path(mr) or state.context.path or ("project-" .. tostring(mr.project_id or ""))
-	state.page_mode = "detail"
+	state.page_mode = "mr_detail"
 	state.detail = M.new_detail(state.host, proj_path, mr.iid, mr.project_id, "overview")
 	state.detail.show_system_notes = state.show_system_notes_default
 	state.focused_field = nil
@@ -1163,11 +1591,45 @@ local function open_mr_from_list(state: any, mr: any): Intent
 	}
 end
 
+local function open_pipeline_from_list(state: any, pipe: any): Intent
+	if type(pipe) ~= "table" or state.host == nil or pipe.id == nil then
+		return { handled = false }
+	end
+	local proj_path = url.extract_project_path(pipe) or state.context.path or ("project-" .. tostring(pipe.project_id or ""))
+	local proj_id = pipe.project_id or state.context.project_id
+	state.page_mode = "pipeline_detail"
+	state.pipeline_detail = M.new_pipeline_detail(state.host, proj_path, pipe.id, proj_id)
+	state.focused_field = nil
+	return {
+		handled = true,
+		focus_node = false,
+		fetch_pipe_detail = true,
+	}
+end
+
+local function open_issue_from_list(state: any, iss: any): Intent
+	if type(iss) ~= "table" or state.host == nil or iss.iid == nil then
+		return { handled = false }
+	end
+	local proj_path = url.extract_project_path(iss) or state.context.path or ("project-" .. tostring(iss.project_id or ""))
+	local proj_id = iss.project_id or state.context.project_id
+	state.page_mode = "issue_detail"
+	state.issue_detail = M.new_issue_detail(state.host, proj_path, iss.iid, proj_id)
+	state.issue_detail.show_system_notes = state.show_system_notes_default
+	state.focused_field = nil
+	return {
+		handled = true,
+		focus_node = false,
+		fetch_issue_detail = true,
+	}
+end
+
 local function get_focused_field_binding(state: any): {
 	id: string,
 	field: TextField,
 	multiline: boolean,
 	on_submit: () -> Intent,
+	on_ctrl_enter: (() -> Intent)?,
 	on_escape: () -> Intent,
 	on_change: (() -> Intent)?,
 }?
@@ -1244,26 +1706,130 @@ local function get_focused_field_binding(state: any): {
 					return { handled = true, switcher_search = ov.field.text }
 				end,
 			}
+		elseif ov.kind == "run_pipeline" then
+			local function close_rp(): Intent
+				state.overlay = nil
+				state.focused_field = nil
+				return { handled = true, focus_node = false }
+			end
+			if fid == M.IDS.RUN_PIPE_REF then
+				return {
+					id = fid,
+					field = ov.ref_field,
+					multiline = false,
+					on_submit = function()
+						state.focused_field = M.IDS.RUN_PIPE_VARS
+						return { handled = true, focus_node = M.IDS.RUN_PIPE_VARS }
+					end,
+					on_ctrl_enter = function() return submit_overlay(state) end,
+					on_escape = close_rp,
+				}
+			elseif fid == M.IDS.RUN_PIPE_VARS then
+				return {
+					id = fid,
+					field = ov.vars_field,
+					multiline = true,
+					on_submit = function() return submit_overlay(state) end,
+					on_ctrl_enter = function() return submit_overlay(state) end,
+					on_escape = close_rp,
+				}
+			end
+		elseif ov.kind == "create_issue" then
+			local function close_ci(): Intent
+				state.overlay = nil
+				state.focused_field = nil
+				return { handled = true, focus_node = false }
+			end
+			if fid == M.IDS.CREATE_ISSUE_TITLE then
+				return {
+					id = fid,
+					field = ov.title_field,
+					multiline = false,
+					on_submit = function()
+						state.focused_field = M.IDS.CREATE_ISSUE_LABELS
+						return { handled = true, focus_node = M.IDS.CREATE_ISSUE_LABELS }
+					end,
+					on_ctrl_enter = function() return submit_overlay(state) end,
+					on_escape = close_ci,
+				}
+			elseif fid == M.IDS.CREATE_ISSUE_LABELS then
+				return {
+					id = fid,
+					field = ov.labels_field,
+					multiline = false,
+					on_submit = function()
+						state.focused_field = M.IDS.CREATE_ISSUE_BODY
+						return { handled = true, focus_node = M.IDS.CREATE_ISSUE_BODY }
+					end,
+					on_ctrl_enter = function() return submit_overlay(state) end,
+					on_escape = close_ci,
+				}
+			elseif fid == M.IDS.CREATE_ISSUE_BODY then
+				return {
+					id = fid,
+					field = ov.body_field,
+					multiline = true,
+					on_submit = function() return submit_overlay(state) end,
+					on_ctrl_enter = function() return submit_overlay(state) end,
+					on_escape = close_ci,
+				}
+			end
 		end
 		return nil
 	end
 
-	if state.page_mode == "list" and fid == M.IDS.LIST_SEARCH then
-		return {
-			id = fid,
-			field = state.search,
-			multiline = false,
-			on_submit = function()
-				state.search_submitted = trim(state.search.text)
-				state.page = 1
-				state.focused_field = nil
-				return { handled = true, focus_node = false, fetch_list = true }
-			end,
-			on_escape = function()
-				state.focused_field = nil
-				return { handled = true, focus_node = false }
-			end,
-		}
+	if state.page_mode == "list" then
+		if state.view_section == "mrs" and fid == M.IDS.LIST_SEARCH then
+			return {
+				id = fid,
+				field = state.search,
+				multiline = false,
+				on_submit = function()
+					state.search_submitted = trim(state.search.text)
+					state.page = 1
+					state.focused_field = nil
+					return { handled = true, focus_node = false, fetch_list = true }
+				end,
+				on_escape = function()
+					state.focused_field = nil
+					return { handled = true, focus_node = false }
+				end,
+			}
+		elseif state.view_section == "pipelines" and fid == M.IDS.PIPE_REF_INPUT then
+			local rp = state.repo_pipelines
+			return {
+				id = fid,
+				field = rp.ref_field,
+				multiline = false,
+				on_submit = function()
+					rp.ref_submitted = trim(rp.ref_field.text)
+					rp.page = 1
+					state.focused_field = nil
+					return { handled = true, focus_node = false, fetch_pipe_list = true }
+				end,
+				on_escape = function()
+					state.focused_field = nil
+					return { handled = true, focus_node = false }
+				end,
+			}
+		elseif state.view_section == "issues" and fid == M.IDS.ISSUE_SEARCH then
+			local iss = state.issues
+			return {
+				id = fid,
+				field = iss.search,
+				multiline = false,
+				on_submit = function()
+					iss.search_submitted = trim(iss.search.text)
+					iss.page = 1
+					state.focused_field = nil
+					return { handled = true, focus_node = false, fetch_issue_list = true }
+				end,
+				on_escape = function()
+					state.focused_field = nil
+					return { handled = true, focus_node = false }
+				end,
+			}
+		end
 	end
 
 	return nil
@@ -1409,6 +1975,28 @@ local function handle_field_key(state: any, binding: any, k: any): Intent
 		state.overlay.line_select.active = state.overlay.line_select.value
 		return { handled = true }
 	end
+	-- Multi-field modal Tab / Shift+Tab focus cycling.
+	if k.name == "tab" and state.overlay ~= nil then
+		local order: { string }? = nil
+		if state.overlay.kind == "create_issue" then
+			order = { M.IDS.CREATE_ISSUE_TITLE, M.IDS.CREATE_ISSUE_LABELS, M.IDS.CREATE_ISSUE_BODY }
+		elseif state.overlay.kind == "run_pipeline" then
+			order = { M.IDS.RUN_PIPE_REF, M.IDS.RUN_PIPE_VARS }
+		end
+		if order ~= nil then
+			local idx = 1
+			for i, fid in order do
+				if fid == binding.id then
+					idx = i
+					break
+				end
+			end
+			local next_idx = if k.shift then (((idx - 2) % #order) + 1) else ((idx % #order) + 1)
+			local next_id = order[next_idx]
+			state.focused_field = next_id
+			return { handled = true, focus_node = next_id }
+		end
+	end
 
 	if (k.ctrl or k.meta) and k.name == "z" then
 		if pop_undo(f) then
@@ -1421,6 +2009,9 @@ local function handle_field_key(state: any, binding: any, k: any): Intent
 	end
 
 	if k.name == "enter" then
+		if (k.ctrl or k.meta) and binding.on_ctrl_enter ~= nil then
+			return binding.on_ctrl_enter()
+		end
 		if binding.multiline then
 			if k.ctrl or k.meta then
 				return binding.on_submit()
@@ -1437,7 +2028,6 @@ local function handle_field_key(state: any, binding: any, k: any): Intent
 		else
 			return binding.on_submit()
 		end
-	elseif k.name == "backspace" then
 		if f.cursor > 0 then
 			push_undo(f)
 			local prev = utf16.prev_pos(f.text, f.cursor)
@@ -1565,8 +2155,13 @@ local function handle_overlay_key(state: any, k: any): Intent
 			}
 		elseif k.name == "y" and ov.text ~= "" then
 			return { handled = true, copy = { text = ov.text, label = "Job log copied" } }
+		elseif k.name == "p" and ov.job_status == "manual" then
+			return {
+				handled = true,
+				mutate = { kind = "play_job", project_id = ov.project_id, job_id = ov.job_id },
+			}
 		end
-	elseif ov.kind == "comment" or ov.kind == "reply" or ov.kind == "inline_comment" then
+	elseif ov.kind == "comment" or ov.kind == "reply" or ov.kind == "inline_comment" or ov.kind == "run_pipeline" or ov.kind == "create_issue" then
 		if (k.ctrl or k.meta) and k.name == "enter" then
 			return submit_overlay(state)
 		elseif ov.kind == "inline_comment" and k.ctrl and k.name == "l" then
@@ -1574,7 +2169,6 @@ local function handle_overlay_key(state: any, k: any): Intent
 			ov.line_select.active = ov.line_select.value
 			return { handled = true }
 		end
-	elseif ov.kind == "switcher" then
 		if k.name == "up" or k.name == "k" then
 			local items = M.get_switcher_items(state)
 			if #items > 0 then
@@ -1615,6 +2209,52 @@ local function move_mr_selection(state: any, delta: number): boolean
 		return false
 	end
 	state.selected_mr_key = next_key
+	return true
+end
+
+local function move_pipeline_selection(state: any, delta: number): boolean
+	local items = state.repo_pipelines.items
+	if #items == 0 then
+		return false
+	end
+	local idx = 0
+	if state.repo_pipelines.selected_id ~= nil then
+		for i, p in items do
+			if p.id == state.repo_pipelines.selected_id then
+				idx = i
+				break
+			end
+		end
+	end
+	local next_idx = if idx == 0 then (if delta >= 0 then 1 else #items) else math.clamp(idx + delta, 1, #items)
+	local next_id = items[next_idx].id
+	if next_id == state.repo_pipelines.selected_id then
+		return false
+	end
+	state.repo_pipelines.selected_id = next_id
+	return true
+end
+
+local function move_issue_selection(state: any, delta: number): boolean
+	local items = state.issues.items
+	if #items == 0 then
+		return false
+	end
+	local idx = 0
+	if state.issues.selected_key ~= nil then
+		for i, iss in items do
+			if M.issue_key(iss) == state.issues.selected_key then
+				idx = i
+				break
+			end
+		end
+	end
+	local next_idx = if idx == 0 then (if delta >= 0 then 1 else #items) else math.clamp(idx + delta, 1, #items)
+	local next_key = M.issue_key(items[next_idx])
+	if next_key == state.issues.selected_key then
+		return false
+	end
+	state.issues.selected_key = next_key
 	return true
 end
 
@@ -1733,6 +2373,152 @@ function M.handle_key(state: any, k: any): Intent
 		if k.ctrl or k.meta or k.alt then
 			return { handled = false }
 		end
+		if k.name == "tab" then
+			local order = { "mrs", "pipelines", "issues" }
+			local idx = 1
+			for i, s in order do
+				if s == state.view_section then
+					idx = i
+					break
+				end
+			end
+			local next_idx = if k.shift then (((idx - 2) % #order) + 1) else ((idx % #order) + 1)
+			state.view_section = order[next_idx]
+			close_all_selects(state)
+			return { handled = true, fetch_active_list = true }
+		elseif k.name == "g" then
+			return M.open_switcher_overlay(state)
+		elseif k.name == "r" then
+			return { handled = true, fetch_active_list = true }
+		elseif k.name == "," then
+			return M.open_settings_overlay(state)
+		end
+
+		if state.view_section == "pipelines" then
+			local rp = state.repo_pipelines
+			if k.name == "j" or k.name == "down" then
+				return { handled = move_pipeline_selection(state, 1) }
+			elseif k.name == "k" or k.name == "up" then
+				return { handled = move_pipeline_selection(state, -1) }
+			elseif k.name == "enter" or k.name == "o" then
+				for _, p in rp.items do
+					if p.id == rp.selected_id then
+						return open_pipeline_from_list(state, p)
+					end
+				end
+				if #rp.items > 0 then
+					rp.selected_id = rp.items[1].id
+					return open_pipeline_from_list(state, rp.items[1])
+				end
+				return { handled = false }
+			elseif k.name == "/" and state.context.kind == "project" then
+				state.focused_field = M.IDS.PIPE_REF_INPUT
+				return { handled = true, focus_node = M.IDS.PIPE_REF_INPUT }
+			elseif k.name == "escape" then
+				if rp.ref_submitted ~= "" or rp.ref_field.text ~= "" then
+					rp.ref_field = M.new_field("")
+					rp.ref_submitted = ""
+					rp.page = 1
+					return { handled = true, fetch_pipe_list = true }
+				end
+				return { handled = false }
+			elseif k.name == "n" then
+				return M.open_run_pipeline_overlay(state)
+			elseif k.name == "1" then
+				rp.status_filter = "all"
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif k.name == "2" then
+				rp.status_filter = "running"
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif k.name == "3" then
+				rp.status_filter = "success"
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif k.name == "4" then
+				rp.status_filter = "failed"
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif k.name == "5" then
+				rp.status_filter = "manual"
+				rp.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif k.name == "[" then
+				if rp.page > 1 then
+					rp.page -= 1
+					return { handled = true, fetch_pipe_list = true }
+				end
+				return { handled = false }
+			elseif k.name == "]" then
+				local can_next = (rp.next_page ~= nil) or (rp.total_pages ~= nil and rp.page < rp.total_pages)
+				if can_next then
+					rp.page = rp.next_page or (rp.page + 1)
+					return { handled = true, fetch_pipe_list = true }
+				end
+				return { handled = false }
+			end
+			return { handled = false }
+		elseif state.view_section == "issues" then
+			local iss = state.issues
+			if k.name == "j" or k.name == "down" then
+				return { handled = move_issue_selection(state, 1) }
+			elseif k.name == "k" or k.name == "up" then
+				return { handled = move_issue_selection(state, -1) }
+			elseif k.name == "enter" or k.name == "o" then
+				for _, it in iss.items do
+					if M.issue_key(it) == iss.selected_key then
+						return open_issue_from_list(state, it)
+					end
+				end
+				if #iss.items > 0 then
+					iss.selected_key = M.issue_key(iss.items[1])
+					return open_issue_from_list(state, iss.items[1])
+				end
+				return { handled = false }
+			elseif k.name == "/" then
+				state.focused_field = M.IDS.ISSUE_SEARCH
+				return { handled = true, focus_node = M.IDS.ISSUE_SEARCH }
+			elseif k.name == "escape" then
+				if iss.search_submitted ~= "" or iss.search.text ~= "" then
+					iss.search = M.new_field("")
+					iss.search_submitted = ""
+					iss.page = 1
+					return { handled = true, fetch_issue_list = true }
+				end
+				return { handled = false }
+			elseif k.name == "n" then
+				return M.open_create_issue_overlay(state)
+			elseif k.name == "1" then
+				iss.state_filter = "opened"
+				iss.page = 1
+				return { handled = true, fetch_issue_list = true }
+			elseif k.name == "2" then
+				iss.state_filter = "closed"
+				iss.page = 1
+				return { handled = true, fetch_issue_list = true }
+			elseif k.name == "3" then
+				iss.state_filter = "all"
+				iss.page = 1
+				return { handled = true, fetch_issue_list = true }
+			elseif k.name == "[" then
+				if iss.page > 1 then
+					iss.page -= 1
+					return { handled = true, fetch_issue_list = true }
+				end
+				return { handled = false }
+			elseif k.name == "]" then
+				local can_next = (iss.next_page ~= nil) or (iss.total_pages ~= nil and iss.page < iss.total_pages)
+				if can_next then
+					iss.page = iss.next_page or (iss.page + 1)
+					return { handled = true, fetch_issue_list = true }
+				end
+				return { handled = false }
+			end
+			return { handled = false }
+		end
+
+		-- MRs list shortcuts.
 		if k.name == "j" or k.name == "down" then
 			return { handled = move_mr_selection(state, 1) }
 		elseif k.name == "k" or k.name == "up" then
@@ -1759,12 +2545,6 @@ function M.handle_key(state: any, k: any): Intent
 				return { handled = true, fetch_list = true }
 			end
 			return { handled = false }
-		elseif k.name == "g" then
-			return M.open_switcher_overlay(state)
-		elseif k.name == "r" then
-			return { handled = true, fetch_list = true }
-		elseif k.name == "," then
-			return M.open_settings_overlay(state)
 		elseif k.name == "1" then
 			state.state_filter = "opened"
 			state.page = 1
@@ -1799,7 +2579,128 @@ function M.handle_key(state: any, k: any): Intent
 		return { handled = false }
 	end
 
-	-- Detail view shortcuts.
+	if state.page_mode == "pipeline_detail" then
+		local pd = state.pipeline_detail
+		if pd == nil or k.ctrl or k.meta or k.alt then
+			return { handled = false }
+		end
+		if k.name == "escape" or k.name == "backspace" then
+			state.page_mode = "list"
+			state.view_section = "pipelines"
+			state.pipeline_detail = nil
+			state.focused_field = nil
+			return {
+				handled = true,
+				focus_node = false,
+				fetch_pipe_list = (state.context.kind == "project"),
+			}
+		elseif k.name == "r" and k.shift then
+			return {
+				handled = true,
+				mutate = {
+					kind = "retry_pipeline",
+					project_id = pd.project_id or pd.project_path,
+					pipeline_id = pd.pipeline_id,
+				},
+			}
+		elseif k.name == "x" and k.shift then
+			return M.open_confirm_cancel_pipeline(state)
+		elseif k.name == "r" and not k.shift then
+			return { handled = true, fetch_pipe_detail = true }
+		elseif k.name == "y" and not k.shift then
+			if pd.pipeline.status == "ok" and pd.pipeline.data ~= nil and type(pd.pipeline.data.web_url) == "string" then
+				return { handled = true, copy = { text = pd.pipeline.data.web_url, label = "Pipeline URL copied" } }
+			end
+			return { handled = false }
+		elseif k.name == "b" and k.shift then
+			if pd.pipeline.status == "ok" and pd.pipeline.data ~= nil and type(pd.pipeline.data.web_url) == "string" then
+				return { handled = true, open_browser = pd.pipeline.data.web_url }
+			end
+			return { handled = false }
+		elseif k.name == "," then
+			return M.open_settings_overlay(state)
+		end
+
+		if pd.jobs.status == "ok" and pd.jobs.data ~= nil then
+			local jobs = M.ordered_jobs(pd.jobs.data.items)
+			if #jobs > 0 then
+				local idx = 1
+				for i, j in jobs do
+					if j.id == pd.selected_job_id then
+						idx = i
+						break
+					end
+				end
+				if k.name == "j" or k.name == "down" then
+					pd.selected_job_id = jobs[math.clamp(idx + 1, 1, #jobs)].id
+					return { handled = true }
+				elseif k.name == "k" or k.name == "up" then
+					pd.selected_job_id = jobs[math.clamp(idx - 1, 1, #jobs)].id
+					return { handled = true }
+				elseif k.name == "enter" or k.name == "l" then
+					local chosen = jobs[idx]
+					if chosen ~= nil then
+						return M.open_job_log_overlay(state, chosen, pd.project_id or pd.project_path)
+					end
+				elseif k.name == "p" and not k.shift then
+					local chosen = jobs[idx]
+					if chosen ~= nil then
+						if chosen.status ~= "manual" then
+							return { handled = true, toast = { level = "info", text = "Selected job is not manual." } }
+						end
+						local job_proj = (type(chosen.pipeline) == "table" and chosen.pipeline.project_id)
+							or pd.project_id
+							or pd.project_path
+						return {
+							handled = true,
+							mutate = { kind = "play_job", project_id = job_proj, job_id = chosen.id },
+						}
+					end
+				end
+			end
+		end
+		return { handled = false }
+	elseif state.page_mode == "issue_detail" then
+		local idet = state.issue_detail
+		if idet == nil or k.ctrl or k.meta or k.alt then
+			return { handled = false }
+		end
+		if k.name == "escape" or k.name == "backspace" then
+			state.page_mode = "list"
+			state.view_section = "issues"
+			state.issue_detail = nil
+			state.focused_field = nil
+			return {
+				handled = true,
+				focus_node = false,
+				fetch_issue_list = true,
+			}
+		elseif k.name == "c" and not k.shift then
+			return M.open_comment_overlay(state)
+		elseif k.name == "x" and k.shift then
+			return M.open_confirm_close_reopen_issue(state)
+		elseif k.name == "s" and not k.shift then
+			idet.show_system_notes = not idet.show_system_notes
+			return { handled = true }
+		elseif k.name == "r" and not k.shift then
+			return { handled = true, fetch_issue_detail = true }
+		elseif k.name == "y" and not k.shift then
+			if idet.issue.status == "ok" and idet.issue.data ~= nil and type(idet.issue.data.web_url) == "string" then
+				return { handled = true, copy = { text = idet.issue.data.web_url, label = "Issue URL copied" } }
+			end
+			return { handled = false }
+		elseif k.name == "b" and k.shift then
+			if idet.issue.status == "ok" and idet.issue.data ~= nil and type(idet.issue.data.web_url) == "string" then
+				return { handled = true, open_browser = idet.issue.data.web_url }
+			end
+			return { handled = false }
+		elseif k.name == "," then
+			return M.open_settings_overlay(state)
+		end
+		return { handled = false }
+	end
+
+	-- MR Detail view shortcuts.
 	local d = state.detail
 	if d == nil then
 		return { handled = false }
@@ -1812,7 +2713,7 @@ function M.handle_key(state: any, k: any): Intent
 		state.page_mode = "list"
 		state.detail = nil
 		state.focused_field = nil
-		return { handled = true, focus_node = false }
+		return { handled = true, focus_node = false, fetch_list = (#state.mrs == 0) }
 	elseif k.name == "tab" then
 		local order = { "overview", "changes", "commits", "pipelines" }
 		local idx = 1
@@ -1936,11 +2837,24 @@ function M.handle_key(state: any, k: any): Intent
 					if chosen ~= nil then
 						return M.open_job_log_overlay(state, chosen)
 					end
+				elseif k.name == "p" and not k.shift then
+					local chosen = jobs[idx]
+					if chosen ~= nil then
+						if chosen.status ~= "manual" then
+							return { handled = true, toast = { level = "info", text = "Selected job is not manual." } }
+						end
+						local job_proj = (type(chosen.pipeline) == "table" and chosen.pipeline.project_id)
+							or d.selected_pipeline_project_id
+							or d.project_id
+						return {
+							handled = true,
+							mutate = { kind = "play_job", project_id = job_proj, job_id = chosen.id },
+						}
+					end
 				end
 			end
 		end
 	end
-
 	return { handled = false }
 end
 
@@ -2057,6 +2971,11 @@ function M.handle_event(state: any, ev: any): Intent
 					handled = true,
 					mutate = { kind = "cancel_job", project_id = ov.project_id, job_id = ov.job_id },
 				}
+			elseif act == "play_log_job" and ov.kind == "job_log" then
+				return {
+					handled = true,
+					mutate = { kind = "play_job", project_id = ov.project_id, job_id = ov.job_id },
+				}
 			elseif act == "copy_log" and ov.kind == "job_log" then
 				return { handled = true, copy = { text = ov.text or "", label = "Job log copied" } }
 			end
@@ -2146,17 +3065,49 @@ function M.handle_event(state: any, ev: any): Intent
 		elseif act == "open_settings" then
 			return M.open_settings_overlay(state)
 		elseif act == "refresh" then
-			if state.page_mode == "detail" then
+			if state.page_mode == "mr_detail" then
 				return { handled = true, fetch_detail = true }
+			elseif state.page_mode == "pipeline_detail" then
+				return { handled = true, fetch_pipe_detail = true }
+			elseif state.page_mode == "issue_detail" then
+				return { handled = true, fetch_issue_detail = true }
 			end
-			return { handled = true, fetch_list = true }
+			return { handled = true, fetch_active_list = true }
 		elseif act == "clear" and id == M.IDS.LIST_SEARCH then
 			state.search = M.new_field("")
 			state.search_submitted = ""
 			state.page = 1
 			state.focused_field = nil
 			return { handled = true, focus_node = false, fetch_list = true }
+		elseif act == "clear" and id == M.IDS.PIPE_REF_INPUT then
+			state.repo_pipelines.ref_field = M.new_field("")
+			state.repo_pipelines.ref_submitted = ""
+			state.repo_pipelines.page = 1
+			state.focused_field = nil
+			return { handled = true, focus_node = false, fetch_pipe_list = true }
+		elseif act == "clear" and id == M.IDS.ISSUE_SEARCH then
+			state.issues.search = M.new_field("")
+			state.issues.search_submitted = ""
+			state.issues.page = 1
+			state.focused_field = nil
+			return { handled = true, focus_node = false, fetch_issue_list = true }
 		elseif act == "reset_filters" then
+			if state.view_section == "pipelines" then
+				state.repo_pipelines.status_filter = "all"
+				state.repo_pipelines.source_select.value = "all"
+				state.repo_pipelines.source_select.open = false
+				state.repo_pipelines.ref_field = M.new_field("")
+				state.repo_pipelines.ref_submitted = ""
+				state.repo_pipelines.page = 1
+				return { handled = true, fetch_pipe_list = true }
+			elseif state.view_section == "issues" then
+				state.issues.state_filter = "opened"
+				state.issues.scope_filter = "all"
+				state.issues.search = M.new_field("")
+				state.issues.search_submitted = ""
+				state.issues.page = 1
+				return { handled = true, fetch_issue_list = true }
+			end
 			state.state_filter = "opened"
 			state.scope_filter = if state.context.kind == "global" then "created_by_me" else "all"
 			state.search = M.new_field("")
@@ -2164,12 +3115,40 @@ function M.handle_event(state: any, ev: any): Intent
 			state.page = 1
 			return { handled = true, fetch_list = true }
 		elseif act == "prev_page" then
+			if state.view_section == "pipelines" then
+				if state.repo_pipelines.page > 1 then
+					state.repo_pipelines.page -= 1
+					return { handled = true, fetch_pipe_list = true }
+				end
+				return { handled = false }
+			elseif state.view_section == "issues" then
+				if state.issues.page > 1 then
+					state.issues.page -= 1
+					return { handled = true, fetch_issue_list = true }
+				end
+				return { handled = false }
+			end
 			if state.page > 1 then
 				state.page -= 1
 				return { handled = true, fetch_list = true }
 			end
 			return { handled = false }
 		elseif act == "next_page" then
+			if state.view_section == "pipelines" then
+				local rp = state.repo_pipelines
+				if rp.next_page ~= nil or (rp.total_pages ~= nil and rp.page < rp.total_pages) then
+					rp.page = rp.next_page or (rp.page + 1)
+					return { handled = true, fetch_pipe_list = true }
+				end
+				return { handled = false }
+			elseif state.view_section == "issues" then
+				local iss = state.issues
+				if iss.next_page ~= nil or (iss.total_pages ~= nil and iss.page < iss.total_pages) then
+					iss.page = iss.next_page or (iss.page + 1)
+					return { handled = true, fetch_issue_list = true }
+				end
+				return { handled = false }
+			end
 			if state.next_page ~= nil or (state.total_pages ~= nil and state.page < state.total_pages) then
 				state.page = state.next_page or (state.page + 1)
 				return { handled = true, fetch_list = true }
@@ -2184,25 +3163,87 @@ function M.handle_event(state: any, ev: any): Intent
 				return { handled = true, fetch_list = true }
 			end
 			return { handled = false }
+		elseif act == "sort" and id == M.IDS.ISSUE_TABLE and type(ev.value) == "table" then
+			local col = ev.value.col
+			local dir = if ev.value.dir == "asc" then "asc" else "desc"
+			if col == "updated" or col == "title" then
+				state.issues.sort = { col = col, dir = dir }
+				state.issues.page = 1
+				return { handled = true, fetch_issue_list = true }
+			end
+			return { handled = false }
+		elseif act == "open_run_pipeline" then
+			return M.open_run_pipeline_overlay(state)
+		elseif act == "open_create_issue" then
+			return M.open_create_issue_overlay(state)
+		elseif act == "open_cancel_pipeline" then
+			return M.open_confirm_cancel_pipeline(state)
 		elseif act == "back" then
+			if state.page_mode == "pipeline_detail" then
+				state.page_mode = "list"
+				state.view_section = "pipelines"
+				state.pipeline_detail = nil
+				state.focused_field = nil
+				return {
+					handled = true,
+					focus_node = false,
+					fetch_pipe_list = (state.context.kind == "project"),
+				}
+			elseif state.page_mode == "issue_detail" then
+				state.page_mode = "list"
+				state.view_section = "issues"
+				state.issue_detail = nil
+				state.focused_field = nil
+				return {
+					handled = true,
+					focus_node = false,
+					fetch_issue_list = true,
+				}
+			end
 			state.page_mode = "list"
 			state.detail = nil
 			state.focused_field = nil
-			return { handled = true, focus_node = false }
+			return { handled = true, focus_node = false, fetch_list = (#state.mrs == 0) }
 		elseif act == "copy_url" then
 			local target_url: string? = nil
+			local label = "URL copied"
 			if id == M.IDS.MR_TABLE and type(ev.item) == "string" then
 				for _, mr in state.mrs do
 					if M.mr_key(mr) == ev.item then
 						target_url = mr.web_url
+						label = "MR URL copied"
 						break
 					end
 				end
+			elseif id == M.IDS.PIPE_TABLE and type(ev.item) == "string" then
+				local pid = tonumber(ev.item)
+				for _, p in state.repo_pipelines.items do
+					if p.id == pid then
+						target_url = p.web_url
+						label = "Pipeline URL copied"
+						break
+					end
+				end
+			elseif id == M.IDS.ISSUE_TABLE and type(ev.item) == "string" then
+				for _, it in state.issues.items do
+					if M.issue_key(it) == ev.item then
+						target_url = it.web_url
+						label = "Issue URL copied"
+						break
+					end
+				end
+			elseif state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil and state.pipeline_detail.pipeline.status == "ok" and state.pipeline_detail.pipeline.data ~= nil then
+				target_url = state.pipeline_detail.pipeline.data.web_url
+				label = "Pipeline URL copied"
+			elseif state.page_mode == "issue_detail" and state.issue_detail ~= nil and state.issue_detail.issue.status == "ok" and state.issue_detail.issue.data ~= nil then
+				target_url = state.issue_detail.issue.data.web_url
+				label = "Issue URL copied"
 			elseif state.detail ~= nil and state.detail.mr.status == "ok" and state.detail.mr.data ~= nil then
 				target_url = state.detail.mr.data.web_url
+				label = "MR URL copied"
 			end
 			if type(target_url) == "string" and target_url ~= "" then
-				return { handled = true, copy = { text = target_url, label = "MR URL copied" } }
+				return { handled = true, copy = { text = target_url, label = label } }
 			end
 			return { handled = false }
 		elseif act == "open_browser" then
@@ -2214,6 +3255,25 @@ function M.handle_event(state: any, ev: any): Intent
 						break
 					end
 				end
+			elseif id == M.IDS.PIPE_TABLE and type(ev.item) == "string" then
+				local pid = tonumber(ev.item)
+				for _, p in state.repo_pipelines.items do
+					if p.id == pid then
+						target_url = p.web_url
+						break
+					end
+				end
+			elseif id == M.IDS.ISSUE_TABLE and type(ev.item) == "string" then
+				for _, it in state.issues.items do
+					if M.issue_key(it) == ev.item then
+						target_url = it.web_url
+						break
+					end
+				end
+			elseif state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil and state.pipeline_detail.pipeline.status == "ok" and state.pipeline_detail.pipeline.data ~= nil then
+				target_url = state.pipeline_detail.pipeline.data.web_url
+			elseif state.page_mode == "issue_detail" and state.issue_detail ~= nil and state.issue_detail.issue.status == "ok" and state.issue_detail.issue.data ~= nil then
+				target_url = state.issue_detail.issue.data.web_url
 			elseif state.detail ~= nil and state.detail.mr.status == "ok" and state.detail.mr.data ~= nil then
 				target_url = state.detail.mr.data.web_url
 			end
@@ -2246,6 +3306,9 @@ function M.handle_event(state: any, ev: any): Intent
 		elseif act == "toggle_draft" then
 			return trigger_draft_toggle(state)
 		elseif act == "open_close_reopen" then
+			if state.page_mode == "issue_detail" then
+				return M.open_confirm_close_reopen_issue(state)
+			end
 			return M.open_confirm_close_reopen(state)
 		elseif act == "view_pipelines" then
 			return switch_detail_tab(state, "pipelines")
@@ -2295,29 +3358,50 @@ function M.handle_event(state: any, ev: any): Intent
 			return { handled = true, fetch_section = "diff_version" }
 		elseif act == "Copy SHA" and id == M.IDS.COMMITS_TABLE and type(ev.item) == "string" then
 			return { handled = true, copy = { text = ev.item, label = "Commit SHA copied" } }
-		elseif act == "retry_pipeline" and state.detail ~= nil then
-			local d = state.detail
-			if d.selected_pipeline_id ~= nil and d.selected_pipeline_project_id ~= nil then
+		elseif act == "retry_pipeline" then
+			if state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil then
+				local pd = state.pipeline_detail
 				return {
 					handled = true,
 					mutate = {
 						kind = "retry_pipeline",
-						project_id = d.selected_pipeline_project_id,
-						pipeline_id = d.selected_pipeline_id,
+						project_id = pd.project_id or pd.project_path,
+						pipeline_id = pd.pipeline_id,
 					},
 				}
+			elseif state.detail ~= nil then
+				local d = state.detail
+				if d.selected_pipeline_id ~= nil and d.selected_pipeline_project_id ~= nil then
+					return {
+						handled = true,
+						mutate = {
+							kind = "retry_pipeline",
+							project_id = d.selected_pipeline_project_id,
+							pipeline_id = d.selected_pipeline_id,
+						},
+					}
+				end
 			end
-		elseif id == M.IDS.JOBS_TABLE and type(ev.item) == "string" then
+		elseif (id == M.IDS.JOBS_TABLE or id == M.IDS.PIPE_DETAIL_JOBS_TABLE) and type(ev.item) == "string" then
 			-- Act strictly on ev.item (clicked/menu row), never previously selected row.
-			local job = find_job_by_id(state.detail, ev.item)
+			local is_pipe_detail = (id == M.IDS.PIPE_DETAIL_JOBS_TABLE)
+			local container = if is_pipe_detail then state.pipeline_detail else state.detail
+			local job = find_job_by_id(container, ev.item)
 			if job == nil then
 				return { handled = false }
 			end
 			local job_proj = (type(job.pipeline) == "table" and job.pipeline.project_id)
-				or (state.detail and state.detail.selected_pipeline_project_id)
-				or (state.detail and state.detail.project_id)
+				or (if is_pipe_detail then (container.project_id or container.project_path) else (container.selected_pipeline_project_id or container.project_id))
 			if act == "view_log" or act == "View log" then
-				return M.open_job_log_overlay(state, job)
+				return M.open_job_log_overlay(state, job, job_proj)
+			elseif act == "play_job" or act == "Play job" then
+				if job.status ~= "manual" then
+					return { handled = true, toast = { level = "info", text = "Job #" .. tostring(job.id) .. " is not manual." } }
+				end
+				return {
+					handled = true,
+					mutate = { kind = "play_job", project_id = job_proj, job_id = job.id },
+				}
 			elseif act == "Retry job" then
 				return {
 					handled = true,
@@ -2328,6 +3412,56 @@ function M.handle_event(state: any, ev: any): Intent
 					handled = true,
 					mutate = { kind = "cancel_job", project_id = job_proj, job_id = job.id },
 				}
+			end
+		elseif id == M.IDS.PIPE_TABLE and type(ev.item) == "string" then
+			local pid = tonumber(ev.item)
+			local pipe = nil
+			for _, p in state.repo_pipelines.items do
+				if p.id == pid then
+					pipe = p
+					break
+				end
+			end
+			if pipe == nil then
+				return { handled = false }
+			end
+			if act == "Open Pipeline" then
+				state.repo_pipelines.selected_id = pipe.id
+				return open_pipeline_from_list(state, pipe)
+			elseif act == "Retry pipeline" then
+				return {
+					handled = true,
+					mutate = {
+						kind = "retry_pipeline",
+						project_id = pipe.project_id or state.context.project_id or state.context.path,
+						pipeline_id = pipe.id,
+					},
+				}
+			elseif act == "Cancel pipeline" then
+				return M.open_confirm_cancel_pipeline(state, pipe)
+			elseif act == "Copy URL" and type(pipe.web_url) == "string" then
+				return { handled = true, copy = { text = pipe.web_url, label = "Pipeline URL copied" } }
+			elseif act == "Open in Browser" and type(pipe.web_url) == "string" then
+				return { handled = true, open_browser = pipe.web_url }
+			end
+		elseif id == M.IDS.ISSUE_TABLE and type(ev.item) == "string" then
+			local issue = nil
+			for _, it in state.issues.items do
+				if M.issue_key(it) == ev.item then
+					issue = it
+					break
+				end
+			end
+			if issue == nil then
+				return { handled = false }
+			end
+			if act == "Open Issue" then
+				state.issues.selected_key = ev.item
+				return open_issue_from_list(state, issue)
+			elseif act == "Copy URL" and type(issue.web_url) == "string" then
+				return { handled = true, copy = { text = issue.web_url, label = "Issue URL copied" } }
+			elseif act == "Open in Browser" and type(issue.web_url) == "string" then
+				return { handled = true, open_browser = issue.web_url }
 			end
 		elseif act == "Open MR" and id == M.IDS.MR_TABLE and type(ev.item) == "string" then
 			for _, mr in state.mrs do
@@ -2350,7 +3484,17 @@ function M.handle_event(state: any, ev: any): Intent
 			end
 		end
 	elseif etype == "select" then
-		if id == M.IDS.STATE_TABS and type(ev.item) == "string" then
+		if id == M.IDS.SECTION_TABS and type(ev.item) == "string" then
+			if ev.item == "mrs" or ev.item == "pipelines" or ev.item == "issues" then
+				if state.view_section == ev.item then
+					return { handled = false }
+				end
+				state.view_section = ev.item
+				state.focused_field = nil
+				close_all_selects(state)
+				return { handled = true, focus_node = false, fetch_active_list = true }
+			end
+		elseif id == M.IDS.STATE_TABS and type(ev.item) == "string" then
 			state.state_filter = ev.item
 			state.page = 1
 			return { handled = true, fetch_list = true }
@@ -2361,6 +3505,65 @@ function M.handle_event(state: any, ev: any): Intent
 		elseif id == M.IDS.MR_TABLE and type(ev.item) == "string" then
 			state.selected_mr_key = ev.item
 			return { handled = true }
+		elseif id == M.IDS.PIPE_STATUS_TABS and type(ev.item) == "string" then
+			state.repo_pipelines.status_filter = ev.item
+			state.repo_pipelines.page = 1
+			return { handled = true, fetch_pipe_list = true }
+		elseif id == M.IDS.PIPE_TABLE and type(ev.item) == "string" then
+			state.repo_pipelines.selected_id = tonumber(ev.item)
+			return { handled = true }
+		elseif id == M.IDS.PIPE_DETAIL_CRUMB and type(ev.item) == "string" then
+			if ev.item == "host" or ev.item == "project" then
+				if ev.item == "project" and state.pipeline_detail ~= nil then
+					state.context = {
+						kind = "project",
+						path = state.pipeline_detail.project_path,
+						project_id = state.pipeline_detail.project_id,
+					}
+					state.page_mode = "list"
+					state.view_section = "pipelines"
+					state.pipeline_detail = nil
+					state.repo_pipelines.page = 1
+					return { handled = true, fetch_pipe_list = true }
+				end
+				state.page_mode = "list"
+				state.view_section = "pipelines"
+				state.pipeline_detail = nil
+				return { handled = true }
+			end
+		elseif id == M.IDS.PIPE_DETAIL_JOBS_TABLE and type(ev.item) == "string" and state.pipeline_detail ~= nil then
+			state.pipeline_detail.selected_job_id = tonumber(ev.item)
+			return { handled = true }
+		elseif id == M.IDS.ISSUE_STATE_TABS and type(ev.item) == "string" then
+			state.issues.state_filter = ev.item
+			state.issues.page = 1
+			return { handled = true, fetch_issue_list = true }
+		elseif id == M.IDS.ISSUE_SCOPE_TABS and type(ev.item) == "string" then
+			state.issues.scope_filter = ev.item
+			state.issues.page = 1
+			return { handled = true, fetch_issue_list = true }
+		elseif id == M.IDS.ISSUE_TABLE and type(ev.item) == "string" then
+			state.issues.selected_key = ev.item
+			return { handled = true }
+		elseif id == M.IDS.ISSUE_CRUMB and type(ev.item) == "string" then
+			if ev.item == "host" or ev.item == "project" then
+				if ev.item == "project" and state.issue_detail ~= nil then
+					state.context = {
+						kind = "project",
+						path = state.issue_detail.project_path,
+						project_id = state.issue_detail.project_id,
+					}
+					state.page_mode = "list"
+					state.view_section = "issues"
+					state.issue_detail = nil
+					state.issues.page = 1
+					return { handled = true, fetch_issue_list = true }
+				end
+				state.page_mode = "list"
+				state.view_section = "issues"
+				state.issue_detail = nil
+				return { handled = true }
+			end
 		elseif id == M.IDS.DETAIL_CRUMB and type(ev.item) == "string" then
 			if ev.item == "host" or ev.item == "project" then
 				if ev.item == "project" and state.detail ~= nil then
@@ -2370,11 +3573,13 @@ function M.handle_event(state: any, ev: any): Intent
 						project_id = state.detail.project_id,
 					}
 					state.page_mode = "list"
+					state.view_section = "mrs"
 					state.detail = nil
 					state.page = 1
 					return { handled = true, fetch_list = true }
 				end
 				state.page_mode = "list"
+				state.view_section = "mrs"
 				state.detail = nil
 				return { handled = true }
 			end
@@ -2409,17 +3614,52 @@ function M.handle_event(state: any, ev: any): Intent
 					return open_mr_from_list(state, mr)
 				end
 			end
+		elseif id == M.IDS.PIPE_TABLE and type(ev.item) == "string" then
+			local pid = tonumber(ev.item)
+			for _, p in state.repo_pipelines.items do
+				if p.id == pid then
+					state.repo_pipelines.selected_id = p.id
+					return open_pipeline_from_list(state, p)
+				end
+			end
+		elseif id == M.IDS.ISSUE_TABLE and type(ev.item) == "string" then
+			for _, it in state.issues.items do
+				if M.issue_key(it) == ev.item then
+					state.issues.selected_key = ev.item
+					return open_issue_from_list(state, it)
+				end
+			end
 		elseif id == M.IDS.JOBS_TABLE and type(ev.item) == "string" then
 			local job = find_job_by_id(state.detail, ev.item)
 			if job ~= nil then
 				state.detail.selected_job_id = job.id
 				return M.open_job_log_overlay(state, job)
 			end
+		elseif id == M.IDS.PIPE_DETAIL_JOBS_TABLE and type(ev.item) == "string" and state.pipeline_detail ~= nil then
+			local job = find_job_by_id(state.pipeline_detail, ev.item)
+			if job ~= nil then
+				state.pipeline_detail.selected_job_id = job.id
+				return M.open_job_log_overlay(state, job, state.pipeline_detail.project_id or state.pipeline_detail.project_path)
+			end
 		end
 	elseif etype == "change" then
 		if id == M.IDS.MR_PAGER and type(ev.value) == "number" then
 			state.page = math.max(1, math.floor(ev.value))
 			return { handled = true, fetch_list = true }
+		elseif id == M.IDS.PIPE_PAGER and type(ev.value) == "number" then
+			state.repo_pipelines.page = math.max(1, math.floor(ev.value))
+			return { handled = true, fetch_pipe_list = true }
+		elseif id == M.IDS.PIPE_SOURCE_SELECT then
+			state.repo_pipelines.source_select.value = tostring(ev.value)
+			state.repo_pipelines.source_select.open = false
+			state.repo_pipelines.page = 1
+			return { handled = true, fetch_pipe_list = true }
+		elseif id == M.IDS.ISSUE_PAGER and type(ev.value) == "number" then
+			state.issues.page = math.max(1, math.floor(ev.value))
+			return { handled = true, fetch_issue_list = true }
+		elseif id == M.IDS.ISSUE_SYS_SWITCH and state.issue_detail ~= nil then
+			state.issue_detail.show_system_notes = ev.value == true
+			return { handled = true }
 		elseif id == M.IDS.SYS_SWITCH and state.detail ~= nil then
 			state.detail.show_system_notes = ev.value == true
 			return { handled = true }
@@ -2453,7 +3693,11 @@ function M.handle_event(state: any, ev: any): Intent
 			return { handled = true }
 		end
 	elseif etype == "toggle" then
-		if id == M.IDS.PIPELINE_SELECT and state.detail ~= nil then
+		if id == M.IDS.PIPE_SOURCE_SELECT then
+			state.repo_pipelines.source_select.open = ev.open == true
+			state.repo_pipelines.source_select.active = state.repo_pipelines.source_select.value
+			return { handled = true }
+		elseif id == M.IDS.PIPELINE_SELECT and state.detail ~= nil then
 			state.detail.pipeline_select.open = ev.open == true
 			state.detail.pipeline_select.active = state.detail.pipeline_select.value
 			return { handled = true }

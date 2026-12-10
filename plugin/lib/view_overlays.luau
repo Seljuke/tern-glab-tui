@@ -10,7 +10,14 @@ local function render_comment_overlay(ui: any, state: any, ov: any): any
 	local is_reply = ov.kind == "reply"
 	local key = ov.kind
 	local foot_id = "layer." .. key .. ".foot"
-	local busy = state.mutating ~= nil and (state.mutating.kind == "comment" or state.mutating.kind == "reply")
+	local busy = state.mutating ~= nil
+		and (
+			state.mutating.kind == "comment"
+			or state.mutating.kind == "reply"
+			or state.mutating.kind == "issue_comment"
+			or state.mutating.kind == "issue_reply"
+		)
+	local prefix = if ov.target_kind == "issue" then "#" else "!"
 
 	return ui.node("overlay", {
 		key = key,
@@ -18,7 +25,7 @@ local function render_comment_overlay(ui: any, state: any, ov: any): any
 		size = "md",
 		modal = true,
 		icon = "message",
-		head = if is_reply then "Reply to discussion" else ("New comment on !" .. tostring(ov.iid)),
+		head = if is_reply then "Reply to discussion" else ("New comment on " .. prefix .. tostring(ov.iid)),
 		foot = foot_id,
 		actions = { outside = "close_overlay" },
 	}, {
@@ -312,7 +319,7 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 		table.insert(meta_parts, ov.job_status)
 	end
 
-	local end_row = ui.node("row", { key = "end", gap = "xs", align = "center" }, {
+	local end_buttons: { any } = {
 		ui.button("Refresh", {
 			key = "refresh_btn",
 			size = "sm",
@@ -322,6 +329,24 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 			busy = ov.loading == true,
 			actions = { click = "refresh_job_log" },
 		}),
+	}
+	if ov.job_status == "manual" then
+		table.insert(
+			end_buttons,
+			ui.button("Play", {
+				key = "play_btn",
+				size = "sm",
+				variant = "primary",
+				icon = "play",
+				keys = { "p" },
+				busy = state.mutating ~= nil and state.mutating.kind == "play_job",
+				disabled = state.mutating ~= nil,
+				actions = { click = "play_log_job" },
+			})
+		)
+	end
+	table.insert(
+		end_buttons,
 		ui.button("Retry", {
 			key = "retry_btn",
 			size = "sm",
@@ -329,7 +354,10 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 			icon = "play",
 			disabled = state.mutating ~= nil,
 			actions = { click = "retry_log_job" },
-		}),
+		})
+	)
+	table.insert(
+		end_buttons,
 		ui.button("Cancel", {
 			key = "cancel_btn",
 			size = "sm",
@@ -337,7 +365,10 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 			icon = "stop",
 			disabled = state.mutating ~= nil,
 			actions = { click = "cancel_log_job" },
-		}),
+		})
+	)
+	table.insert(
+		end_buttons,
 		ui.button("Copy", {
 			key = "copy_btn",
 			size = "sm",
@@ -346,7 +377,10 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 			keys = { "y" },
 			disabled = (ov.text == nil or ov.text == ""),
 			actions = { click = "copy_log" },
-		}),
+		})
+	)
+	table.insert(
+		end_buttons,
 		ui.button("", {
 			key = "close_btn",
 			size = "sm",
@@ -354,8 +388,9 @@ local function render_job_log_overlay(ui: any, state: any, ov: any): any
 			icon = "x",
 			title = "Close (Esc)",
 			actions = { click = "close_overlay" },
-		}),
-	})
+		})
+	)
+	local end_row = ui.node("row", { key = "end", gap = "xs", align = "center" }, end_buttons)
 
 	local children: { any } = { end_row }
 
@@ -452,6 +487,119 @@ local function render_confirm_overlay(ui: any, state: any, ov: any): any
 				variant = if ov.danger then "danger" else "primary",
 				keys = { "enter" },
 				busy = busy,
+				actions = { click = "submit_overlay" },
+			}),
+		}),
+	})
+end
+
+local function render_run_pipeline_overlay(ui: any, state: any, ov: any): any
+	local busy = state.mutating ~= nil and state.mutating.kind == "create_pipeline"
+	return ui.node("overlay", {
+		key = "run_pipeline",
+		anchor = "center",
+		size = "md",
+		modal = true,
+		icon = "play",
+		head = "Run Pipeline",
+		meta = tostring(ov.project_path or ""),
+		foot = "layer.run_pipeline.foot",
+		actions = { outside = "close_overlay" },
+	}, {
+		ui.text({ ui.span("Branch or tag ref", "strong") }),
+		ui.node("input", {
+			key = "ref_input",
+			text = ov.ref_field.text,
+			cursor = ov.ref_field.cursor,
+			anchor = ov.ref_field.anchor,
+			icon = "branch",
+			placeholder = "main",
+		}),
+		ui.text({ ui.span("Variables (optional)", "strong") }),
+		ui.node("editor", {
+			key = "vars_body",
+			text = ov.vars_field.text,
+			cursor = ov.vars_field.cursor,
+			anchor = ov.vars_field.anchor,
+			maxLines = 8,
+			variant = "field",
+			placeholder = "Optional variables, one per line:\nKEY=VALUE",
+		}),
+		ui.text({ ui.span("Tab switches field · Ctrl+Enter / Cmd+Enter runs pipeline", "muted") }),
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Cancel", {
+				key = "cancel_btn",
+				variant = "quiet",
+				keys = { "esc" },
+				actions = { click = "close_overlay" },
+			}),
+			ui.button("Run Pipeline", {
+				key = "submit_btn",
+				variant = "primary",
+				icon = "play",
+				keys = { "cmd", "enter" },
+				busy = busy,
+				disabled = state.mutating ~= nil and not busy,
+				actions = { click = "submit_overlay" },
+			}),
+		}),
+	})
+end
+
+local function render_create_issue_overlay(ui: any, state: any, ov: any): any
+	local busy = state.mutating ~= nil and state.mutating.kind == "create_issue"
+	return ui.node("overlay", {
+		key = "create_issue",
+		anchor = "center",
+		size = "md",
+		modal = true,
+		icon = "plus",
+		head = "New Issue",
+		meta = tostring(ov.project_path or ""),
+		foot = "layer.create_issue.foot",
+		actions = { outside = "close_overlay" },
+	}, {
+		ui.text({ ui.span("Title", "strong") }),
+		ui.node("input", {
+			key = "title_input",
+			text = ov.title_field.text,
+			cursor = ov.title_field.cursor,
+			anchor = ov.title_field.anchor,
+			placeholder = "Issue title…",
+		}),
+		ui.text({ ui.span("Labels (comma-separated, optional)", "strong") }),
+		ui.node("input", {
+			key = "labels_input",
+			text = ov.labels_field.text,
+			cursor = ov.labels_field.cursor,
+			anchor = ov.labels_field.anchor,
+			placeholder = "bug, ui",
+		}),
+		ui.text({ ui.span("Description (Markdown, optional)", "strong") }),
+		ui.node("editor", {
+			key = "body",
+			text = ov.body_field.text,
+			cursor = ov.body_field.cursor,
+			anchor = ov.body_field.anchor,
+			maxLines = 10,
+			variant = "field",
+			placeholder = "Describe the issue… (Ctrl+Enter / Cmd+Enter to create)",
+		}),
+		ui.text({ ui.span("Tab switches field · Ctrl+Enter / Cmd+Enter creates issue", "muted") }),
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Cancel", {
+				key = "cancel_btn",
+				variant = "quiet",
+				keys = { "esc" },
+				actions = { click = "close_overlay" },
+			}),
+			ui.button("Create Issue", {
+				key = "submit_btn",
+				variant = "primary",
+				icon = "plus",
+				keys = { "cmd", "enter" },
+				busy = busy,
+				disabled = state.mutating ~= nil and not busy,
 				actions = { click = "submit_overlay" },
 			}),
 		}),
@@ -579,7 +727,7 @@ local function render_settings_overlay(ui: any, state: any, ov: any): any
 		size = "md",
 		modal = true,
 		icon = "sliders",
-		head = "GitLab MRs Settings",
+		head = "GitLab Settings",
 		foot = "layer.settings.foot",
 		actions = { outside = "close_overlay" },
 	}, children)
@@ -604,6 +752,10 @@ function M.render(state: any): any?
 		node = render_job_log_overlay(ui, state, ov)
 	elseif ov.kind == "confirm" then
 		node = render_confirm_overlay(ui, state, ov)
+	elseif ov.kind == "run_pipeline" then
+		node = render_run_pipeline_overlay(ui, state, ov)
+	elseif ov.kind == "create_issue" then
+		node = render_create_issue_overlay(ui, state, ov)
 	elseif ov.kind == "settings" then
 		node = render_settings_overlay(ui, state, ov)
 	end

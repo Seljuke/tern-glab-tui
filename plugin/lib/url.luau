@@ -8,6 +8,18 @@ export type GitRemote = {
 	project_path: string,
 }
 
+export type GitLabUrlKind = "mr" | "issue" | "pipeline" | "job"
+
+export type GitLabUrl = {
+	kind: GitLabUrlKind,
+	scheme: string,
+	host: string,
+	project_path: string,
+	iid: number,
+	tab: string?,
+	fragment: string?,
+}
+
 export type MrUrl = {
 	scheme: string,
 	host: string,
@@ -163,7 +175,18 @@ function M.parse_git_remote(raw: string?): GitRemote?
 	return { host = host, project_path = project_path }
 end
 
-function M.parse_mr_url(raw: string?): MrUrl?
+local URL_PATTERNS: { { kind: GitLabUrlKind, pattern: string } } = {
+	{ kind = "mr", pattern = "^(https?)://([^/%?#@]+)/(.+)/%-/merge_requests/(%d+)(.*)$" },
+	{ kind = "issue", pattern = "^(https?)://([^/%?#@]+)/(.+)/%-/issues/(%d+)(.*)$" },
+	{ kind = "pipeline", pattern = "^(https?)://([^/%?#@]+)/(.+)/%-/pipelines/(%d+)(.*)$" },
+	{ kind = "job", pattern = "^(https?)://([^/%?#@]+)/(.+)/%-/jobs/(%d+)(.*)$" },
+	{ kind = "mr", pattern = "^(https?)://([^/%?#@]+)/(.+)/merge_requests/(%d+)(.*)$" },
+	{ kind = "issue", pattern = "^(https?)://([^/%?#@]+)/(.+)/issues/(%d+)(.*)$" },
+	{ kind = "pipeline", pattern = "^(https?)://([^/%?#@]+)/(.+)/pipelines/(%d+)(.*)$" },
+	{ kind = "job", pattern = "^(https?)://([^/%?#@]+)/(.+)/jobs/(%d+)(.*)$" },
+}
+
+function M.parse_gitlab_url(raw: string?): GitLabUrl?
 	if type(raw) ~= "string" then
 		return nil
 	end
@@ -183,13 +206,22 @@ function M.parse_mr_url(raw: string?): MrUrl?
 		base = string.sub(base, 1, q - 1)
 	end
 
-	local scheme, authority, proj, iid_str, tail =
-		string.match(base, "^(https?)://([^/%?#@]+)/(.+)/%-/merge_requests/(%d+)(.*)$")
-	if scheme == nil then
-		scheme, authority, proj, iid_str, tail =
-			string.match(base, "^(https?)://([^/%?#@]+)/(.+)/merge_requests/(%d+)(.*)$")
+	local kind: GitLabUrlKind? = nil
+	local scheme: string? = nil
+	local authority: string? = nil
+	local proj: string? = nil
+	local iid_str: string? = nil
+	local tail: string? = nil
+
+	for _, spec in URL_PATTERNS do
+		local sc, au, pr, id, tl = string.match(base, spec.pattern)
+		if sc ~= nil then
+			kind = spec.kind
+			scheme, authority, proj, iid_str, tail = sc, au, pr, id, tl
+			break
+		end
 	end
-	if scheme == nil or authority == nil or proj == nil or iid_str == nil then
+	if kind == nil or scheme == nil or authority == nil or proj == nil or iid_str == nil or tail == nil then
 		return nil
 	end
 	if tail ~= "" and string.sub(tail, 1, 1) ~= "/" then
@@ -201,15 +233,19 @@ function M.parse_mr_url(raw: string?): MrUrl?
 	if host == nil or project_path == nil or iid == nil or iid < 1 then
 		return nil
 	end
-	local tab = "overview"
-	if tail == "/diffs" or string.sub(tail, 1, 7) == "/diffs/" then
-		tab = "changes"
-	elseif tail == "/commits" or string.sub(tail, 1, 9) == "/commits/" then
-		tab = "commits"
-	elseif tail == "/pipelines" or string.sub(tail, 1, 11) == "/pipelines/" then
-		tab = "pipelines"
+	local tab: string? = nil
+	if kind == "mr" then
+		tab = "overview"
+		if tail == "/diffs" or string.sub(tail, 1, 7) == "/diffs/" then
+			tab = "changes"
+		elseif tail == "/commits" or string.sub(tail, 1, 9) == "/commits/" then
+			tab = "commits"
+		elseif tail == "/pipelines" or string.sub(tail, 1, 11) == "/pipelines/" then
+			tab = "pipelines"
+		end
 	end
 	return {
+		kind = kind,
 		scheme = string.lower(scheme),
 		host = host,
 		project_path = project_path,
@@ -219,19 +255,34 @@ function M.parse_mr_url(raw: string?): MrUrl?
 	}
 end
 
-function M.extract_project_path(mr: any): string?
-	if type(mr) ~= "table" then
+function M.parse_mr_url(raw: string?): MrUrl?
+	local parsed = M.parse_gitlab_url(raw)
+	if parsed == nil or parsed.kind ~= "mr" then
 		return nil
 	end
-	if type(mr.references) == "table" and type(mr.references.full) == "string" then
-		local stripped = string.gsub(mr.references.full, "!%d+$", "")
+	return {
+		scheme = parsed.scheme,
+		host = parsed.host,
+		project_path = parsed.project_path,
+		iid = parsed.iid,
+		tab = parsed.tab,
+		fragment = parsed.fragment,
+	}
+end
+
+function M.extract_project_path(item: any): string?
+	if type(item) ~= "table" then
+		return nil
+	end
+	if type(item.references) == "table" and type(item.references.full) == "string" then
+		local stripped = string.gsub(item.references.full, "[!#]%d+$", "")
 		local p = clean_project_path(stripped)
 		if p ~= nil then
 			return p
 		end
 	end
-	if type(mr.web_url) == "string" then
-		local parsed = M.parse_mr_url(mr.web_url)
+	if type(item.web_url) == "string" then
+		local parsed = M.parse_gitlab_url(item.web_url)
 		if parsed ~= nil then
 			return parsed.project_path
 		end

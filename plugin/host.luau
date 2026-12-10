@@ -6,8 +6,10 @@ local gitlab = require("./lib/gitlab")
 local state_mod = require("./lib/state")
 local url = require("./lib/url")
 local view_detail = require("./lib/view_detail")
+local view_issues = require("./lib/view_issues")
 local view_list = require("./lib/view_list")
 local view_overlays = require("./lib/view_overlays")
+local view_pipelines = require("./lib/view_pipelines")
 
 local BROWSER_BYPASS_SUFFIX = "#tern-glab-browser"
 local SEARCH_DEBOUNCE_MS = 250
@@ -60,7 +62,8 @@ local function is_current(
 	expected_host: string?,
 	req_slot: string?,
 	req_id: number?,
-	section_name: string?
+	section_name: string?,
+	section_group: ("mr" | "pipeline" | "issue")?
 ): boolean
 	if state.stopped then
 		return false
@@ -77,8 +80,18 @@ local function is_current(
 		return false
 	end
 	if section_name ~= nil then
-		if state.detail == nil or state.section_req_ids[section_name] ~= req_id then
-			return false
+		if section_group == "pipeline" then
+			if state.pipeline_detail == nil or state.pipe_section_req_ids[section_name] ~= req_id then
+				return false
+			end
+		elseif section_group == "issue" then
+			if state.issue_detail == nil or state.issue_section_req_ids[section_name] ~= req_id then
+				return false
+			end
+		else
+			if state.detail == nil or state.section_req_ids[section_name] ~= req_id then
+				return false
+			end
 		end
 	elseif req_slot ~= nil then
 		if state[req_slot] ~= req_id then
@@ -154,9 +167,18 @@ local function apply_focus(cx: any, target: string | false)
 end
 
 -- Forward declarations for mutual recursion across fetches and refresh timer.
+local fetch_active_list: (state: any, cx: any) -> ()
 local fetch_list: (state: any, cx: any) -> ()
 local fetch_detail: (state: any, cx: any) -> ()
 local fetch_section: (state: any, cx: any, section: string) -> ()
+local fetch_repo_pipelines: (state: any, cx: any) -> ()
+local fetch_pipe_section: (state: any, cx: any, section: string) -> ()
+local fetch_pipeline_detail: (state: any, cx: any) -> ()
+local fetch_issues: (state: any, cx: any) -> ()
+local fetch_issue_section: (state: any, cx: any, section: string) -> ()
+local fetch_issue_detail: (state: any, cx: any) -> ()
+local fetch_job_log: (state: any, cx: any, spec: { project_id: number | string, job_id: number }) -> ()
+local open_job_link: (state: any, cx: any, host: string, project_path: string, job_id: number) -> ()
 local fetch_user: (state: any, cx: any) -> ()
 local fetch_version: (state: any, cx: any) -> ()
 local arm_refresh_timer: (state: any, cx: any) -> ()
@@ -173,16 +195,34 @@ arm_refresh_timer = function(state: any, cx: any)
 	end
 	local ms = math.max(15000, math.floor(state.refresh_secs * 1000))
 	entry.refresh_timer = tern.timer(ms, function()
-		if not is_current(state, nil, nil, nil, nil) then
+		if not is_current(state, nil, nil, nil, nil, nil) then
 			return
 		end
 		if state.overlay == nil and state.focused_field == nil and state.mutating == nil then
-			if state.page_mode == "detail" and state.detail ~= nil then
+			if state.page_mode == "mr_detail" and state.detail ~= nil then
 				if state.detail.mr.status ~= "loading" then
 					fetch_detail(state, cx)
 				end
-			elseif not state.list_loading and state.host ~= nil then
-				fetch_list(state, cx)
+			elseif state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil then
+				if state.pipeline_detail.pipeline.status ~= "loading" then
+					fetch_pipeline_detail(state, cx)
+				end
+			elseif state.page_mode == "issue_detail" and state.issue_detail ~= nil then
+				if state.issue_detail.issue.status ~= "loading" then
+					fetch_issue_detail(state, cx)
+				end
+			elseif state.host ~= nil then
+				if state.view_section == "pipelines" then
+					if not state.repo_pipelines.loading and state.context.kind == "project" then
+						fetch_repo_pipelines(state, cx)
+					end
+				elseif state.view_section == "issues" then
+					if not state.issues.loading then
+						fetch_issues(state, cx)
+					end
+				elseif not state.list_loading then
+					fetch_list(state, cx)
+				end
 			end
 		end
 		arm_refresh_timer(state, cx)
@@ -567,7 +607,436 @@ fetch_detail = function(state: any, cx: any)
 	cx:render()
 end
 
-local function fetch_job_log(state: any, cx: any, spec: { project_id: number | string, job_id: number })
+fetch_repo_pipelines = function(state: any, cx: any)
+	local rp = state.repo_pipelines
+	if state.context.kind ~= "project" then
+		rp.loading = false
+		rp.error = nil
+		cx:render()
+		return
+	end
+	local host = state.host
+	if host == nil then
+		rp.loading = false
+		rp.error = "No configured glab host found. Run: glab auth login --hostname <host>"
+		cx:render()
+		return
+	end
+	local profile, perr = auth.get_profile(host)
+	if profile == nil then
+		rp.loading = false
+		rp.error = perr
+		cx:render()
+		return
+	end
+	local project_ref: (number | string)? = state.context.project_id or state.context.path
+	if project_ref == nil or project_ref == "" then
+		rp.loading = false
+		rp.error = "Project path is required."
+		cx:render()
+		return
+	end
+
+	local req_id = state_mod.next_req_id(state)
+	state.pipe_list_req_id = req_id
+	rp.loading = true
+	rp.error = nil
+	cx:render()
+
+	gitlab.list_project_pipelines(
+		profile.host,
+		project_ref,
+		{
+			status = rp.status_filter,
+			ref = rp.ref_submitted,
+			source = rp.source_select.value,
+			page = rp.page,
+			per_page = 25,
+		},
+		function(res, err)
+			if not is_current(state, profile.host, "pipe_list_req_id", req_id, nil, nil) then
+				return
+			end
+			rp.loading = false
+			state.auth_source = auth.cached_source(profile.host)
+			if err ~= nil or res == nil then
+				rp.error = err or "Failed to load pipelines."
+				cx:render()
+				return
+			end
+			rp.error = nil
+			rp.items = res.items or {}
+			rp.page = res.page or rp.page
+			rp.next_page = res.next_page
+			rp.prev_page = res.prev_page
+			rp.total = res.total
+			rp.total_pages = res.total_pages
+
+			local found = false
+			if rp.selected_id ~= nil then
+				for _, p in rp.items do
+					if p.id == rp.selected_id then
+						found = true
+						break
+					end
+				end
+			end
+			if not found then
+				rp.selected_id = if #rp.items > 0 then rp.items[1].id else nil
+			end
+			if state.context.kind == "project" and #rp.items > 0 and state.context.project_id == nil and rp.items[1].project_id ~= nil then
+				state.context.project_id = rp.items[1].project_id
+				record_kv_recent(profile.host, "project", state.context.path, state.context.project_id)
+			end
+			cx:render()
+		end
+	)
+end
+
+fetch_pipe_section = function(state: any, cx: any, section: string)
+	local pd = state.pipeline_detail
+	if pd == nil then
+		return
+	end
+	local profile, perr = auth.get_profile(pd.host)
+	if profile == nil then
+		if pd[section] ~= nil then
+			pd[section].status = "error"
+			pd[section].error = perr
+		end
+		cx:render()
+		return
+	end
+	local project_ref: string | number = pd.project_id or pd.project_path
+	local req_id = state_mod.next_req_id(state)
+	state.pipe_section_req_ids[section] = req_id
+
+	local function begin_load(sec: any)
+		if sec.data == nil then
+			sec.status = "loading"
+		end
+		sec.refreshing = true
+		sec.error = nil
+	end
+
+	if section == "pipeline" then
+		begin_load(pd.pipeline)
+		gitlab.get_pipeline(profile.host, project_ref, pd.pipeline_id, function(data, err)
+			if not is_current(state, profile.host, nil, req_id, "pipeline", "pipeline") then
+				return
+			end
+			pd.pipeline.refreshing = false
+			state.auth_source = auth.cached_source(profile.host)
+			if err ~= nil or type(data) ~= "table" then
+				if pd.pipeline.data == nil then
+					pd.pipeline.status = "error"
+					pd.pipeline.error = err or "Failed to load pipeline."
+				end
+				cx:render()
+				return
+			end
+			pd.pipeline.status = "ok"
+			pd.pipeline.data = data
+			pd.pipeline.error = nil
+			if data.project_id ~= nil then
+				pd.project_id = data.project_id
+			end
+			local p = url.extract_project_path(data)
+			if p ~= nil then
+				pd.project_path = p
+			end
+			record_kv_recent(profile.host, "project", pd.project_path, pd.project_id)
+			cx:render()
+		end)
+	elseif section == "jobs" then
+		begin_load(pd.jobs)
+		gitlab.get_pipeline_jobs(profile.host, project_ref, pd.pipeline_id, function(data, err)
+			if not is_current(state, profile.host, nil, req_id, "jobs", "pipeline") then
+				return
+			end
+			pd.jobs.refreshing = false
+			if err ~= nil or data == nil then
+				if pd.jobs.data == nil then
+					pd.jobs.status = "error"
+					pd.jobs.error = err or "Failed to load jobs."
+				end
+			else
+				pd.jobs.status = "ok"
+				pd.jobs.data = data
+				local ordered = state_mod.ordered_jobs(data.items)
+				if pd.pending_job_id ~= nil then
+					pd.selected_job_id = pd.pending_job_id
+					pd.pending_job_id = nil
+				end
+				local found = false
+				if pd.selected_job_id ~= nil then
+					for _, j in ordered do
+						if j.id == pd.selected_job_id then
+							found = true
+							break
+						end
+					end
+				end
+				if not found then
+					pd.selected_job_id = if #ordered > 0 then ordered[1].id else nil
+				end
+			end
+			cx:render()
+		end)
+	end
+end
+
+fetch_pipeline_detail = function(state: any, cx: any)
+	local pd = state.pipeline_detail
+	if pd == nil then
+		return
+	end
+	local profile, perr = auth.get_profile(pd.host)
+	if profile == nil then
+		pd.pipeline.status = "error"
+		pd.pipeline.error = perr
+		cx:render()
+		return
+	end
+	state.pipe_detail_req_id = state_mod.next_req_id(state)
+	fetch_pipe_section(state, cx, "pipeline")
+	fetch_pipe_section(state, cx, "jobs")
+	cx:render()
+end
+
+open_job_link = function(state: any, cx: any, host: string, project_path: string, job_id: number)
+	local profile, perr = auth.get_profile(host)
+	if profile == nil then
+		state.view_section = "pipelines"
+		state.page_mode = "pipeline_detail"
+		state.pipeline_detail = state_mod.new_pipeline_detail(host, project_path, job_id, nil)
+		state.pipeline_detail.pipeline.status = "error"
+		state.pipeline_detail.pipeline.error = perr
+		cx:render()
+		return
+	end
+	if not auth.is_project_allowed(project_path, nil) then
+		state.view_section = "pipelines"
+		state.repo_pipelines.error = "Blocked by TERN_GLAB_PIN_PROJECT."
+		cx:render()
+		return
+	end
+	state.view_section = "pipelines"
+	state.repo_pipelines.loading = true
+	state.repo_pipelines.error = nil
+	local req_id = state_mod.next_req_id(state)
+	state.pipe_detail_req_id = req_id
+	cx:render()
+
+	gitlab.get_job(profile.host, project_path, job_id, function(job, err)
+		if not is_current(state, profile.host, "pipe_detail_req_id", req_id, nil, nil) then
+			return
+		end
+		state.repo_pipelines.loading = false
+		if err ~= nil or type(job) ~= "table" then
+			state.repo_pipelines.error = err or ("Failed to load job #" .. tostring(job_id) .. ".")
+			cx:render()
+			return
+		end
+		local job_proj_id = (type(job.pipeline) == "table" and job.pipeline.project_id) or nil
+		local proj_ref: number | string = job_proj_id or project_path
+		if type(job.pipeline) == "table" and type(job.pipeline.id) == "number" then
+			state.page_mode = "pipeline_detail"
+			state.pipeline_detail = state_mod.new_pipeline_detail(profile.host, project_path, job.pipeline.id, job_proj_id)
+			state.pipeline_detail.selected_job_id = job.id
+			state.pipeline_detail.pending_job_id = job.id
+			fetch_pipeline_detail(state, cx)
+		end
+		local intent = state_mod.open_job_log_overlay(state, job, proj_ref)
+		if intent.fetch_job_log ~= nil then
+			fetch_job_log(state, cx, intent.fetch_job_log)
+		end
+		cx:render()
+	end)
+end
+
+fetch_issues = function(state: any, cx: any)
+	local iss = state.issues
+	local host = state.host
+	if host == nil then
+		iss.loading = false
+		iss.error = "No configured glab host found. Run: glab auth login --hostname <host>"
+		cx:render()
+		return
+	end
+	local profile, perr = auth.get_profile(host)
+	if profile == nil then
+		iss.loading = false
+		iss.error = perr
+		cx:render()
+		return
+	end
+
+	local req_id = state_mod.next_req_id(state)
+	state.issue_list_req_id = req_id
+	iss.loading = true
+	iss.error = nil
+	cx:render()
+
+	gitlab.list_issues(
+		profile.host,
+		state.context,
+		{
+			state = iss.state_filter,
+			scope = iss.scope_filter,
+			search = iss.search_submitted,
+			order_by = iss.sort.col,
+			sort = iss.sort.dir,
+			page = iss.page,
+			per_page = 25,
+		},
+		function(res, err)
+			if not is_current(state, profile.host, "issue_list_req_id", req_id, nil, nil) then
+				return
+			end
+			iss.loading = false
+			state.auth_source = auth.cached_source(profile.host)
+			if err ~= nil or res == nil then
+				iss.error = err or "Failed to load issues."
+				cx:render()
+				return
+			end
+			iss.error = nil
+			iss.items = res.items or {}
+			iss.page = res.page or iss.page
+			iss.next_page = res.next_page
+			iss.prev_page = res.prev_page
+			iss.total = res.total
+			iss.total_pages = res.total_pages
+
+			local found = false
+			if iss.selected_key ~= nil then
+				for _, it in iss.items do
+					if state_mod.issue_key(it) == iss.selected_key then
+						found = true
+						break
+					end
+				end
+			end
+			if not found then
+				iss.selected_key = if #iss.items > 0 then state_mod.issue_key(iss.items[1]) else nil
+			end
+			if state.context.kind == "project" and #iss.items > 0 and state.context.project_id == nil and iss.items[1].project_id ~= nil then
+				state.context.project_id = iss.items[1].project_id
+				record_kv_recent(profile.host, "project", state.context.path, state.context.project_id)
+			elseif state.context.kind == "group" then
+				record_kv_recent(profile.host, "group", state.context.path, nil)
+			end
+			cx:render()
+		end
+	)
+end
+
+fetch_issue_section = function(state: any, cx: any, section: string)
+	local idet = state.issue_detail
+	if idet == nil then
+		return
+	end
+	local profile, perr = auth.get_profile(idet.host)
+	if profile == nil then
+		if idet[section] ~= nil then
+			idet[section].status = "error"
+			idet[section].error = perr
+		end
+		cx:render()
+		return
+	end
+	local project_ref: string | number = idet.project_id or idet.project_path
+	local req_id = state_mod.next_req_id(state)
+	state.issue_section_req_ids[section] = req_id
+
+	local function begin_load(sec: any)
+		if sec.data == nil then
+			sec.status = "loading"
+		end
+		sec.refreshing = true
+		sec.error = nil
+	end
+
+	if section == "issue" then
+		begin_load(idet.issue)
+		gitlab.get_issue(profile.host, project_ref, idet.iid, function(data, err)
+			if not is_current(state, profile.host, nil, req_id, "issue", "issue") then
+				return
+			end
+			idet.issue.refreshing = false
+			state.auth_source = auth.cached_source(profile.host)
+			if err ~= nil or type(data) ~= "table" then
+				if idet.issue.data == nil then
+					idet.issue.status = "error"
+					idet.issue.error = err or "Failed to load issue."
+				end
+				cx:render()
+				return
+			end
+			idet.issue.status = "ok"
+			idet.issue.data = data
+			idet.issue.error = nil
+			if data.project_id ~= nil then
+				idet.project_id = data.project_id
+			end
+			local p = url.extract_project_path(data)
+			if p ~= nil then
+				idet.project_path = p
+			end
+			record_kv_recent(profile.host, "project", idet.project_path, idet.project_id)
+			cx:render()
+		end)
+	elseif section == "discussions" then
+		begin_load(idet.discussions)
+		gitlab.get_issue_discussions(profile.host, project_ref, idet.iid, function(data, err)
+			if not is_current(state, profile.host, nil, req_id, "discussions", "issue") then
+				return
+			end
+			idet.discussions.refreshing = false
+			if err ~= nil then
+				if idet.discussions.data == nil then
+					idet.discussions.status = "error"
+					idet.discussions.error = err
+				end
+			else
+				idet.discussions.status = "ok"
+				idet.discussions.data = data
+			end
+			cx:render()
+		end)
+	end
+end
+
+fetch_issue_detail = function(state: any, cx: any)
+	local idet = state.issue_detail
+	if idet == nil then
+		return
+	end
+	local profile, perr = auth.get_profile(idet.host)
+	if profile == nil then
+		idet.issue.status = "error"
+		idet.issue.error = perr
+		cx:render()
+		return
+	end
+	state.issue_detail_req_id = state_mod.next_req_id(state)
+	fetch_issue_section(state, cx, "issue")
+	fetch_issue_section(state, cx, "discussions")
+	cx:render()
+end
+
+fetch_active_list = function(state: any, cx: any)
+	if state.view_section == "pipelines" then
+		fetch_repo_pipelines(state, cx)
+	elseif state.view_section == "issues" then
+		fetch_issues(state, cx)
+	else
+		fetch_list(state, cx)
+	end
+end
+
+fetch_job_log = function(state: any, cx: any, spec: { project_id: number | string, job_id: number })
 	local host = state.host
 	if host == nil or auth.get_profile(host) == nil then
 		return
@@ -675,6 +1144,8 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 	end
 
 	local expected_detail_req = state.detail_req_id
+	local expected_pipe_detail_req = state.pipe_detail_req_id
+	local expected_issue_detail_req = state.issue_detail_req_id
 	local target_key = tostring(m.discussion_id or m.job_id or m.pipeline_id or m.iid or "")
 	state.mutating = { kind = m.kind, target_key = target_key }
 	cx:render()
@@ -702,7 +1173,19 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 	end
 
 	local function same_detail(): boolean
-		return state.page_mode == "detail" and state.detail ~= nil and state.detail_req_id == expected_detail_req
+		return state.page_mode == "mr_detail" and state.detail ~= nil and state.detail_req_id == expected_detail_req
+	end
+
+	local function same_pipe_detail(): boolean
+		return state.page_mode == "pipeline_detail"
+			and state.pipeline_detail ~= nil
+			and state.pipe_detail_req_id == expected_pipe_detail_req
+	end
+
+	local function same_issue_detail(): boolean
+		return state.page_mode == "issue_detail"
+			and state.issue_detail ~= nil
+			and state.issue_detail_req_id == expected_issue_detail_req
 	end
 
 	if m.kind == "comment" then
@@ -854,6 +1337,75 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 				if same_detail() then
 					fetch_section(state, cx, "pipelines")
 				end
+				if same_pipe_detail() then
+					fetch_pipeline_detail(state, cx)
+				elseif state.page_mode == "list" and state.view_section == "pipelines" then
+					fetch_repo_pipelines(state, cx)
+				end
+			end, nil)
+		end)
+	elseif m.kind == "cancel_pipeline" then
+		gitlab.cancel_pipeline(host, m.project_id, m.pipeline_id, function(data, err)
+			finish(err == nil, "Canceled pipeline #" .. tostring(m.pipeline_id), err, function()
+				if state.overlay ~= nil and state.overlay.kind == "confirm" then
+					state.overlay = nil
+				end
+				if same_pipe_detail() then
+					if type(data) == "table" then
+						state.pipeline_detail.pipeline.status = "ok"
+						state.pipeline_detail.pipeline.data = data
+					else
+						fetch_pipe_section(state, cx, "pipeline")
+					end
+					fetch_pipe_section(state, cx, "jobs")
+				elseif state.page_mode == "list" and state.view_section == "pipelines" then
+					fetch_repo_pipelines(state, cx)
+				end
+			end, nil)
+		end)
+	elseif m.kind == "create_pipeline" then
+		gitlab.create_pipeline(host, m.project_ref, m.ref, m.variables, function(data, err)
+			local msg = if type(data) == "table" and data.id ~= nil
+				then ("Started pipeline #" .. tostring(data.id))
+				else "Started pipeline"
+			finish(err == nil, msg, err, function()
+				if state.overlay ~= nil and state.overlay.kind == "run_pipeline" then
+					state.overlay = nil
+					state.focused_field = nil
+					apply_focus(cx, false)
+				end
+				if type(data) == "table" and type(data.id) == "number" then
+					local ppath = url.extract_project_path(data) or m.project_path or state.context.path or ""
+					state.view_section = "pipelines"
+					state.page_mode = "pipeline_detail"
+					state.pipeline_detail =
+						state_mod.new_pipeline_detail(host, ppath, data.id, data.project_id or state.context.project_id)
+					state.pipeline_detail.pipeline.status = "ok"
+					state.pipeline_detail.pipeline.data = data
+					fetch_pipeline_detail(state, cx)
+				else
+					fetch_repo_pipelines(state, cx)
+				end
+			end, nil)
+		end)
+	elseif m.kind == "play_job" then
+		gitlab.play_job(host, m.project_id, m.job_id, function(data, err)
+			finish(err == nil, "Triggered job #" .. tostring(m.job_id), err, function()
+				if same_detail() then
+					fetch_section(state, cx, "jobs")
+					fetch_section(state, cx, "pipelines")
+				end
+				if same_pipe_detail() then
+					fetch_pipe_section(state, cx, "jobs")
+					fetch_pipe_section(state, cx, "pipeline")
+				end
+				if state.overlay ~= nil and state.overlay.kind == "job_log" and state.overlay.job_id == m.job_id then
+					state.overlay.job_status = if type(data) == "table" and type(data.status) == "string"
+						then data.status
+						else "pending"
+					state.overlay.loading = true
+					fetch_job_log(state, cx, { project_id = state.overlay.project_id, job_id = state.overlay.job_id })
+				end
 			end, nil)
 		end)
 	elseif m.kind == "retry_job" then
@@ -861,6 +1413,10 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 			finish(err == nil, "Retried job #" .. tostring(m.job_id), err, function()
 				if same_detail() then
 					fetch_section(state, cx, "jobs")
+				end
+				if same_pipe_detail() then
+					fetch_pipe_section(state, cx, "jobs")
+					fetch_pipe_section(state, cx, "pipeline")
 				end
 				if state.overlay ~= nil and state.overlay.kind == "job_log" and state.overlay.job_id == m.job_id then
 					if type(data) == "table" and data.id ~= nil then
@@ -878,8 +1434,91 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 				if same_detail() then
 					fetch_section(state, cx, "jobs")
 				end
+				if same_pipe_detail() then
+					fetch_pipe_section(state, cx, "jobs")
+					fetch_pipe_section(state, cx, "pipeline")
+				end
 				if state.overlay ~= nil and state.overlay.kind == "job_log" and state.overlay.job_id == m.job_id then
 					state.overlay.job_status = "canceled"
+				end
+			end, nil)
+		end)
+	elseif m.kind == "create_issue" then
+		gitlab.create_issue(host, m.project_ref, m.fields, function(data, err)
+			local msg = if type(data) == "table" and data.iid ~= nil
+				then ("Created issue #" .. tostring(data.iid))
+				else "Created issue"
+			finish(err == nil, msg, err, function()
+				if state.overlay ~= nil and state.overlay.kind == "create_issue" then
+					state.overlay = nil
+					state.focused_field = nil
+					apply_focus(cx, false)
+				end
+				if type(data) == "table" and type(data.iid) == "number" then
+					local ppath = url.extract_project_path(data) or m.project_path or state.context.path or ""
+					state.view_section = "issues"
+					state.page_mode = "issue_detail"
+					state.issue_detail =
+						state_mod.new_issue_detail(host, ppath, data.iid, data.project_id or state.context.project_id)
+					state.issue_detail.show_system_notes = state.show_system_notes_default
+					state.issue_detail.issue.status = "ok"
+					state.issue_detail.issue.data = data
+					fetch_issue_detail(state, cx)
+				else
+					fetch_issues(state, cx)
+				end
+			end, nil)
+		end)
+	elseif m.kind == "issue_comment" then
+		gitlab.create_issue_discussion(host, m.project_id, m.iid, m.body, function(_data, err)
+			finish(err == nil, "Comment posted", err, function()
+				if same_issue_detail() then
+					state.issue_detail.drafts["comment"] = nil
+				end
+				if state.overlay ~= nil and state.overlay.kind == "comment" then
+					state.overlay = nil
+					state.focused_field = nil
+					apply_focus(cx, false)
+				end
+				if same_issue_detail() then
+					fetch_issue_section(state, cx, "discussions")
+					fetch_issue_section(state, cx, "issue")
+				end
+			end, nil)
+		end)
+	elseif m.kind == "issue_reply" then
+		gitlab.reply_issue_discussion(host, m.project_id, m.iid, m.discussion_id, m.body, function(_data, err)
+			finish(err == nil, "Reply posted", err, function()
+				if same_issue_detail() then
+					state.issue_detail.drafts["reply:" .. tostring(m.discussion_id)] = nil
+				end
+				if state.overlay ~= nil and state.overlay.kind == "reply" then
+					state.overlay = nil
+					state.focused_field = nil
+					apply_focus(cx, false)
+				end
+				if same_issue_detail() then
+					fetch_issue_section(state, cx, "discussions")
+				end
+			end, nil)
+		end)
+	elseif m.kind == "close_issue" or m.kind == "reopen_issue" then
+		local ev_name = if m.kind == "close_issue" then "close" else "reopen"
+		gitlab.update_issue(host, m.project_id, m.iid, { state_event = ev_name }, function(data, err)
+			local msg = if m.kind == "close_issue"
+				then ("Closed #" .. tostring(m.iid))
+				else ("Reopened #" .. tostring(m.iid))
+			finish(err == nil, msg, err, function()
+				if state.overlay ~= nil and state.overlay.kind == "confirm" then
+					state.overlay = nil
+				end
+				if same_issue_detail() then
+					if type(data) == "table" then
+						state.issue_detail.issue.status = "ok"
+						state.issue_detail.issue.data = data
+					else
+						fetch_issue_section(state, cx, "issue")
+					end
 				end
 			end, nil)
 		end)
@@ -919,13 +1558,24 @@ local function execute_intent(state: any, cx: any, intent: state_mod.Intent)
 			state.scope_filter = "created_by_me"
 			state.page_mode = "list"
 			state.detail = nil
+			state.pipeline_detail = nil
+			state.issue_detail = nil
 			state.page = 1
 			state.mrs = {}
 			state.selected_mr_key = nil
+			state.repo_pipelines.page = 1
+			state.repo_pipelines.items = {}
+			state.repo_pipelines.selected_id = nil
+			state.issues.page = 1
+			state.issues.items = {}
+			state.issues.selected_key = nil
 			fetch_user(state, cx)
 			fetch_version(state, cx)
-			fetch_list(state, cx)
+			fetch_active_list(state, cx)
 		end
+	end
+	if intent.fetch_active_list then
+		fetch_active_list(state, cx)
 	end
 	if intent.fetch_list then
 		fetch_list(state, cx)
@@ -935,6 +1585,18 @@ local function execute_intent(state: any, cx: any, intent: state_mod.Intent)
 	end
 	if intent.fetch_section ~= nil then
 		fetch_section(state, cx, intent.fetch_section)
+	end
+	if intent.fetch_pipe_list then
+		fetch_repo_pipelines(state, cx)
+	end
+	if intent.fetch_pipe_detail then
+		fetch_pipeline_detail(state, cx)
+	end
+	if intent.fetch_issue_list then
+		fetch_issues(state, cx)
+	end
+	if intent.fetch_issue_detail then
+		fetch_issue_detail(state, cx)
 	end
 	if intent.fetch_job_log ~= nil then
 		fetch_job_log(state, cx, intent.fetch_job_log)
@@ -947,33 +1609,35 @@ local function execute_intent(state: any, cx: any, intent: state_mod.Intent)
 	end
 end
 
-local function parse_launch_args(args: { string }?): { host: string, project_path: string?, iid: number?, tab: string? }?
+local function parse_launch_args(args: { string }?): { host: string, project_path: string?, iid: number?, tab: string?, kind: string }?
 	if type(args) ~= "table" or #args == 0 then
 		return nil
 	end
 	if #args == 1 and type(args[1]) == "string" then
-		local parsed_url = url.parse_mr_url(args[1])
+		local parsed_url = url.parse_gitlab_url(args[1])
 		if parsed_url ~= nil then
 			return {
 				host = parsed_url.host,
 				project_path = parsed_url.project_path,
 				iid = parsed_url.iid,
 				tab = parsed_url.tab,
+				kind = parsed_url.kind,
 			}
 		end
-		return { host = args[1] }
+		return { host = args[1], kind = "mr" }
 	end
 	local h = if type(args[1]) == "string" then args[1] else nil
 	local p = if type(args[2]) == "string" and args[2] ~= "" then args[2] else nil
 	local iid = if type(args[3]) == "string" then tonumber(args[3]) else nil
 	local tab = if type(args[4]) == "string" and args[4] ~= "" then args[4] else nil
+	local kind = if type(args[5]) == "string" and args[5] ~= "" then args[5] else "mr"
 	if h == nil then
 		return nil
 	end
-	return { host = h, project_path = p, iid = iid, tab = tab }
+	return { host = h, project_path = p, iid = iid, tab = tab, kind = kind }
 end
 
-tern.block.define("mrs", {
+tern.block.define("gitlab", {
 	font = "sans",
 	features = { "edit", "undo" },
 
@@ -1014,6 +1678,9 @@ tern.block.define("mrs", {
 			end
 			if type(saved.refresh_secs) == "number" then
 				state.refresh_secs = saved.refresh_secs
+			end
+			if saved.view_section == "mrs" or saved.view_section == "pipelines" or saved.view_section == "issues" then
+				state.view_section = saved.view_section
 			end
 			if type(saved.state_filter) == "string" then
 				state.state_filter = saved.state_filter
@@ -1058,7 +1725,8 @@ tern.block.define("mrs", {
 			if type(saved.open_mr) == "table" and saved.open_mr.iid ~= nil and saved.open_mr.project_path ~= nil then
 				local mr_host = saved.open_mr.host or profile.host
 				local mr_prof, mr_perr = auth.get_profile(mr_host)
-				state.page_mode = "detail"
+				state.view_section = "mrs"
+				state.page_mode = "mr_detail"
 				state.detail = state_mod.new_detail(
 					if mr_prof ~= nil then mr_prof.host else tostring(mr_host),
 					tostring(saved.open_mr.project_path),
@@ -1076,8 +1744,57 @@ tern.block.define("mrs", {
 				else
 					fetch_detail(state, cx)
 				end
+			elseif
+				type(saved.open_pipeline) == "table"
+				and saved.open_pipeline.pipeline_id ~= nil
+				and saved.open_pipeline.project_path ~= nil
+			then
+				local p_host = saved.open_pipeline.host or profile.host
+				local p_prof, p_perr = auth.get_profile(p_host)
+				state.view_section = "pipelines"
+				state.page_mode = "pipeline_detail"
+				state.pipeline_detail = state_mod.new_pipeline_detail(
+					if p_prof ~= nil then p_prof.host else tostring(p_host),
+					tostring(saved.open_pipeline.project_path),
+					tonumber(saved.open_pipeline.pipeline_id) or 0,
+					saved.open_pipeline.project_id
+				)
+				if p_prof == nil then
+					state.pipeline_detail.pipeline.status = "error"
+					state.pipeline_detail.pipeline.error = p_perr
+				elseif not auth.is_project_allowed(state.pipeline_detail.project_path, state.pipeline_detail.project_id) then
+					state.pipeline_detail.pipeline.status = "error"
+					state.pipeline_detail.pipeline.error = "Blocked by TERN_GLAB_PIN_PROJECT."
+				else
+					fetch_pipeline_detail(state, cx)
+				end
+			elseif
+				type(saved.open_issue) == "table"
+				and saved.open_issue.iid ~= nil
+				and saved.open_issue.project_path ~= nil
+			then
+				local i_host = saved.open_issue.host or profile.host
+				local i_prof, i_perr = auth.get_profile(i_host)
+				state.view_section = "issues"
+				state.page_mode = "issue_detail"
+				state.issue_detail = state_mod.new_issue_detail(
+					if i_prof ~= nil then i_prof.host else tostring(i_host),
+					tostring(saved.open_issue.project_path),
+					tonumber(saved.open_issue.iid) or 0,
+					saved.open_issue.project_id
+				)
+				state.issue_detail.show_system_notes = state.show_system_notes_default
+				if i_prof == nil then
+					state.issue_detail.issue.status = "error"
+					state.issue_detail.issue.error = i_perr
+				elseif not auth.is_project_allowed(state.issue_detail.project_path, state.issue_detail.project_id) then
+					state.issue_detail.issue.status = "error"
+					state.issue_detail.issue.error = "Blocked by TERN_GLAB_PIN_PROJECT."
+				else
+					fetch_issue_detail(state, cx)
+				end
 			else
-				fetch_list(state, cx)
+				fetch_active_list(state, cx)
 			end
 			arm_refresh_timer(state, cx)
 			return state
@@ -1089,10 +1806,25 @@ tern.block.define("mrs", {
 				-- Untrusted host: ZERO network calls, immediate clear configuration guidance.
 				state.host = launch.host
 				if launch.project_path ~= nil and launch.iid ~= nil then
-					state.page_mode = "detail"
-					state.detail = state_mod.new_detail(launch.host, launch.project_path, launch.iid, nil, "overview")
-					state.detail.mr.status = "error"
-					state.detail.mr.error = perr
+					if launch.kind == "issue" then
+						state.view_section = "issues"
+						state.page_mode = "issue_detail"
+						state.issue_detail = state_mod.new_issue_detail(launch.host, launch.project_path, launch.iid, nil)
+						state.issue_detail.issue.status = "error"
+						state.issue_detail.issue.error = perr
+					elseif launch.kind == "pipeline" or launch.kind == "job" then
+						state.view_section = "pipelines"
+						state.page_mode = "pipeline_detail"
+						state.pipeline_detail = state_mod.new_pipeline_detail(launch.host, launch.project_path, launch.iid, nil)
+						state.pipeline_detail.pipeline.status = "error"
+						state.pipeline_detail.pipeline.error = perr
+					else
+						state.view_section = "mrs"
+						state.page_mode = "mr_detail"
+						state.detail = state_mod.new_detail(launch.host, launch.project_path, launch.iid, nil, "overview")
+						state.detail.mr.status = "error"
+						state.detail.mr.error = perr
+					end
 				else
 					state.list_loading = false
 					state.list_error = perr
@@ -1112,12 +1844,28 @@ tern.block.define("mrs", {
 			fetch_user(state, cx)
 			fetch_version(state, cx)
 			if launch.project_path ~= nil and launch.iid ~= nil then
-				state.page_mode = "detail"
-				state.detail = state_mod.new_detail(profile.host, launch.project_path, launch.iid, nil, launch.tab or "overview")
-				state.detail.show_system_notes = state.show_system_notes_default
-				fetch_detail(state, cx)
+				if launch.kind == "issue" then
+					state.view_section = "issues"
+					state.page_mode = "issue_detail"
+					state.issue_detail = state_mod.new_issue_detail(profile.host, launch.project_path, launch.iid, nil)
+					state.issue_detail.show_system_notes = state.show_system_notes_default
+					fetch_issue_detail(state, cx)
+				elseif launch.kind == "pipeline" then
+					state.view_section = "pipelines"
+					state.page_mode = "pipeline_detail"
+					state.pipeline_detail = state_mod.new_pipeline_detail(profile.host, launch.project_path, launch.iid, nil)
+					fetch_pipeline_detail(state, cx)
+				elseif launch.kind == "job" then
+					open_job_link(state, cx, profile.host, launch.project_path, launch.iid)
+				else
+					state.view_section = "mrs"
+					state.page_mode = "mr_detail"
+					state.detail = state_mod.new_detail(profile.host, launch.project_path, launch.iid, nil, launch.tab or "overview")
+					state.detail.show_system_notes = state.show_system_notes_default
+					fetch_detail(state, cx)
+				end
 			else
-				fetch_list(state, cx)
+				fetch_active_list(state, cx)
 			end
 			arm_refresh_timer(state, cx)
 			return state
@@ -1170,9 +1918,20 @@ tern.block.define("mrs", {
 	end,
 
 	view = function(state, cx)
-		local v = if state.page_mode == "detail" and state.detail ~= nil
-			then view_detail.render(state, cx)
-			else view_list.render(state, cx)
+		local v: { main: any, dock: any }
+		if state.page_mode == "mr_detail" and state.detail ~= nil then
+			v = view_detail.render(state, cx)
+		elseif state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil then
+			v = view_pipelines.render_detail(state, cx)
+		elseif state.page_mode == "issue_detail" and state.issue_detail ~= nil then
+			v = view_issues.render_detail(state, cx)
+		elseif state.view_section == "pipelines" then
+			v = view_pipelines.render_list(state, cx)
+		elseif state.view_section == "issues" then
+			v = view_issues.render_list(state, cx)
+		else
+			v = view_list.render(state, cx)
+		end
 		local layer = view_overlays.render(state)
 		return {
 			main = v.main,
@@ -1182,7 +1941,7 @@ tern.block.define("mrs", {
 	end,
 
 	title = function(state)
-		if state.page_mode == "detail" and state.detail ~= nil then
+		if state.page_mode == "mr_detail" and state.detail ~= nil then
 			local d = state.detail
 			if d.mr.status == "error" then
 				return "!" .. tostring(d.iid) .. " · Error"
@@ -1194,11 +1953,36 @@ tern.block.define("mrs", {
 				return full
 			end
 			return "!" .. tostring(d.iid) .. " · Loading…"
+		elseif state.page_mode == "pipeline_detail" and state.pipeline_detail ~= nil then
+			local pd = state.pipeline_detail
+			if pd.pipeline.status == "error" then
+				return "#" .. tostring(pd.pipeline_id) .. " · Error"
+			elseif pd.pipeline.status == "ok" then
+				return "#" .. tostring(pd.pipeline_id) .. " · Pipeline"
+			end
+			return "#" .. tostring(pd.pipeline_id) .. " · Loading…"
+		elseif state.page_mode == "issue_detail" and state.issue_detail ~= nil then
+			local idet = state.issue_detail
+			if idet.issue.status == "error" then
+				return "#" .. tostring(idet.iid) .. " · Error"
+			elseif idet.issue.status == "ok" and type(idet.issue.data) == "table" then
+				local full = "#" .. tostring(idet.iid) .. " · " .. tostring(idet.issue.data.title or "")
+				if #full > 48 then
+					return string.sub(full, 1, 47) .. "…"
+				end
+				return full
+			end
+			return "#" .. tostring(idet.iid) .. " · Loading…"
 		end
-		if state.context ~= nil and type(state.context.path) == "string" and state.context.path ~= "" then
-			return "MRs · " .. state.context.path
+		local path = if state.context ~= nil and type(state.context.path) == "string" and state.context.path ~= ""
+			then state.context.path
+			else nil
+		if state.view_section == "pipelines" then
+			return if path ~= nil then ("Pipelines · " .. path) else "Pipelines"
+		elseif state.view_section == "issues" then
+			return if path ~= nil then ("Issues · " .. path) else "Issues · Mine"
 		end
-		return "MRs · Mine"
+		return if path ~= nil then ("MRs · " .. path) else "MRs · Mine"
 	end,
 
 	key = function(state, key, cx)

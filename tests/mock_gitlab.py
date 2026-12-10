@@ -29,10 +29,11 @@ class MockState:
         self.delay_rules: list[tuple[str, float]] = []
         self.requests: list[dict] = []
         self.image_leak_hits = 0
-        self.next_note_id = 9500
+        self.next_note_id = 9700
         self.next_disc_id = 100
+        self.next_pipeline_id = 8502
+        self.next_issue_iid = 11
         self._init_fixtures()
-
     def _init_fixtures(self) -> None:
         self.user = {
             "id": 42,
@@ -58,6 +59,9 @@ class MockState:
                     "![leak](http://127.0.0.1:9/leak.png)\n\n"
                     '<img src="http://127.0.0.1:9/html-leak.png" alt="status-badge">\n\n'
                     "[Trusted MR !102 diffs](https://gitlab.mock.local/alice/demo-repo/-/merge_requests/102/diffs)\n\n"
+                    "[Linked Issue #11](https://gitlab.mock.local/alice/demo-repo/-/issues/11)\n\n"
+                    "[Linked Pipeline #8501](https://gitlab.mock.local/alice/demo-repo/-/pipelines/8501)\n\n"
+                    "[Linked Job #9501](https://gitlab.mock.local/alice/demo-repo/-/jobs/9501)\n\n"
                     "[Untrusted MR](https://evil.example.com/foo/bar/-/merge_requests/999)\n\n"
                     "```sh\necho should-not-have-run-button\n```"
                 ),
@@ -418,8 +422,134 @@ class MockState:
                     "pipeline": {"id": 8002, "project_id": 777},
                 },
             ],
+            (501, 8501): [
+                {
+                    "id": 9501,
+                    "stage": "deploy",
+                    "name": "deploy-staging",
+                    "status": "manual",
+                    "duration": None,
+                    "pipeline": {"id": 8501, "project_id": 501},
+                },
+                {
+                    "id": 9502,
+                    "stage": "test",
+                    "name": "smoke",
+                    "status": "success",
+                    "duration": 25,
+                    "pipeline": {"id": 8501, "project_id": 501},
+                },
+            ],
+            (501, 8502): [],
         }
 
+        self.project_pipelines: dict[tuple[int, int], dict] = {
+            (501, 8501): {
+                "id": 8501,
+                "project_id": 501,
+                "ref": "main",
+                "status": "manual",
+                "source": "push",
+                "sha": "deadbeef11112222333344445555666677778888",
+                "duration": 42,
+                "user": copy.deepcopy(self.user),
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/pipelines/8501",
+                "created_at": "2026-12-10T15:10:00Z",
+                "updated_at": "2026-12-10T15:12:00Z",
+            },
+            (501, 8502): {
+                "id": 8502,
+                "project_id": 501,
+                "ref": "release/v1",
+                "status": "running",
+                "source": "web",
+                "sha": "cafe123400001111222233334444555566667777",
+                "duration": 18,
+                "user": copy.deepcopy(self.user),
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/pipelines/8502",
+                "created_at": "2026-12-10T14:50:00Z",
+                "updated_at": "2026-12-10T14:55:00Z",
+            },
+        }
+
+        self.issues: dict[tuple[int, int], dict] = {
+            (501, 11): {
+                "id": 50111,
+                "iid": 11,
+                "project_id": 501,
+                "title": "Track streaming tail memory ceiling",
+                "description": (
+                    "Investigate rolling buffer behavior.\n\n"
+                    "![issue-leak](http://127.0.0.1:9/issue-leak.png)\n\n"
+                    "```sh\necho issue-should-not-have-run\n```"
+                ),
+                "state": "opened",
+                "labels": ["bug", "ci"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [copy.deepcopy(self.user)],
+                "milestone": {"id": 1, "title": "v0.2.0"},
+                "user_notes_count": 1,
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/issues/11",
+                "references": {"full": "alice/demo-repo#11"},
+                "created_at": "2026-12-09T09:00:00Z",
+                "updated_at": "2026-12-10T15:30:00Z",
+            },
+            (502, 21): {
+                "id": 50221,
+                "iid": 21,
+                "project_id": 502,
+                "title": "Platform API rate limit investigation",
+                "description": "Cross-project issue in other/platform-api.",
+                "state": "opened",
+                "labels": ["api"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/other/platform-api/-/issues/21",
+                "references": {"full": "other/platform-api#21"},
+                "created_at": "2026-12-08T09:00:00Z",
+                "updated_at": "2026-12-10T11:00:00Z",
+            },
+        }
+
+        self.issue_discussions: dict[tuple[int, int], list[dict]] = {
+            (501, 11): [
+                {
+                    "id": "iss_disc_1",
+                    "individual_note": False,
+                    "notes": [
+                        {
+                            "id": 9601,
+                            "type": "DiscussionNote",
+                            "body": "Reproduced on large CI job log.",
+                            "author": {"id": 99, "username": "reviewer1", "name": "Rev One"},
+                            "created_at": "2026-12-10T15:35:00Z",
+                            "system": False,
+                            "resolvable": False,
+                            "resolved": False,
+                        }
+                    ],
+                },
+                {
+                    "id": "iss_sys_1",
+                    "individual_note": True,
+                    "notes": [
+                        {
+                            "id": 9602,
+                            "type": None,
+                            "body": "added ~bug label",
+                            "author": copy.deepcopy(self.user),
+                            "created_at": "2026-12-10T15:32:00Z",
+                            "system": True,
+                            "resolvable": False,
+                            "resolved": False,
+                        }
+                    ],
+                },
+            ],
+            (502, 21): [],
+        }
     def resolve_project_id(self, seg: str) -> int | None:
         decoded = unquote(seg)
         if decoded.isdigit():
@@ -609,6 +739,14 @@ def make_handler(state: MockState):
                 self._send_json(200, items, hdrs)
                 return
 
+            # Global Issues list: intentionally omits x-total to verify Prev/Next pagination fallback.
+            if method == "GET" and rel == "/issues":
+                with state.lock:
+                    all_issues = [copy.deepcopy(it) for it in state.issues.values()]
+                filtered = self._filter_issues(all_issues, query)
+                self._send_json(200, filtered, {"x-next-page": "", "x-prev-page": ""})
+                return
+
             parts = [p for p in rel.split("/") if p]
 
             # Group MR list: /groups/<enc>/merge_requests
@@ -619,6 +757,23 @@ def make_handler(state: MockState):
                         m for m in state.mrs.values() if m["references"]["full"].lower().startswith(grp + "/")
                     ]
                 filtered = self._filter_mrs(all_mrs, query)
+                self._send_json(
+                    200,
+                    filtered,
+                    {"x-total": str(len(filtered)), "x-total-pages": "1", "x-next-page": "", "x-prev-page": ""},
+                )
+                return
+
+            # Group Issues list: /groups/<enc>/issues
+            if len(parts) == 3 and parts[0] == "groups" and parts[2] == "issues" and method == "GET":
+                grp = unquote(parts[1]).lower()
+                with state.lock:
+                    all_issues = [
+                        copy.deepcopy(it)
+                        for it in state.issues.values()
+                        if it["references"]["full"].lower().startswith(grp + "/")
+                    ]
+                filtered = self._filter_issues(all_issues, query)
                 self._send_json(
                     200,
                     filtered,
@@ -810,7 +965,75 @@ def make_handler(state: MockState):
                         self._send_json(200, items, {"x-next-page": ""})
                         return
 
-                # /projects/<pid>/pipelines/<pipeline_id>/jobs or /retry
+                # /projects/<pid>/pipelines (list)
+                if len(parts) == 3 and parts[2] == "pipelines" and method == "GET":
+                    with state.lock:
+                        items = [copy.deepcopy(p) for (pr, _), p in state.project_pipelines.items() if pr == pid]
+                    st = query.get("status")
+                    ref = query.get("ref")
+                    src = query.get("source")
+                    if st and st != "all":
+                        items = [p for p in items if p.get("status") == st]
+                    if ref:
+                        items = [p for p in items if p.get("ref") == ref]
+                    if src and src != "all":
+                        items = [p for p in items if p.get("source") == src]
+                    items.sort(key=lambda p: p["id"], reverse=True)
+                    self._send_json(
+                        200,
+                        items,
+                        {"x-total": str(len(items)), "x-total-pages": "1", "x-next-page": "", "x-prev-page": ""},
+                    )
+                    return
+
+                # POST /projects/<pid>/pipeline (singular create pipeline)
+                if len(parts) == 3 and parts[2] == "pipeline" and method == "POST":
+                    ref_val = str((body or {}).get("ref", "")).strip() if isinstance(body, dict) else ""
+                    if not ref_val:
+                        self._send_json(400, {"message": "ref is missing"})
+                        return
+                    with state.lock:
+                        state.next_pipeline_id += 1
+                        new_id = state.next_pipeline_id
+                        proj_path = next((p["path_with_namespace"] for p in state.projects if p["id"] == pid), "alice/demo-repo")
+                        created = {
+                            "id": new_id,
+                            "project_id": pid,
+                            "ref": ref_val,
+                            "status": "pending",
+                            "source": "api",
+                            "sha": "f00dbabe99990000111122223333444455556666",
+                            "duration": None,
+                            "user": copy.deepcopy(state.user),
+                            "variables": copy.deepcopy((body or {}).get("variables", [])),
+                            "web_url": f"https://gitlab.mock.local/{proj_path}/-/pipelines/{new_id}",
+                            "created_at": "2026-12-10T16:10:00Z",
+                            "updated_at": "2026-12-10T16:10:00Z",
+                        }
+                        state.project_pipelines[(pid, new_id)] = created
+                        state.jobs[(pid, new_id)] = []
+                        res = copy.deepcopy(created)
+                    self._send_json(201, res)
+                    return
+
+                # GET /projects/<pid>/pipelines/<pipeline_id>
+                if len(parts) == 4 and parts[2] == "pipelines" and parts[3].isdigit() and method == "GET":
+                    pipe_id = int(parts[3])
+                    with state.lock:
+                        pipe = state.project_pipelines.get((pid, pipe_id))
+                        if pipe is None:
+                            for p in state.pipelines_101:
+                                if p["id"] == pipe_id and p["project_id"] == pid:
+                                    pipe = p
+                                    break
+                        res = copy.deepcopy(pipe) if pipe is not None else None
+                    if res is None:
+                        self._send_json(404, {"message": "404 Pipeline Not Found"})
+                        return
+                    self._send_json(200, res)
+                    return
+
+                # /projects/<pid>/pipelines/<pipeline_id>/jobs | retry | cancel
                 if len(parts) == 5 and parts[2] == "pipelines" and parts[3].isdigit():
                     pipe_id = int(parts[3])
                     if parts[4] == "jobs" and method == "GET":
@@ -819,10 +1042,44 @@ def make_handler(state: MockState):
                         self._send_json(200, items, {"x-next-page": ""})
                         return
                     if parts[4] == "retry" and method == "POST":
-                        self._send_json(201, {"id": pipe_id, "project_id": pid, "status": "pending"})
+                        with state.lock:
+                            pipe = state.project_pipelines.get((pid, pipe_id))
+                            if pipe is not None:
+                                pipe["status"] = "pending"
+                                res = copy.deepcopy(pipe)
+                            else:
+                                res = {"id": pipe_id, "project_id": pid, "status": "pending"}
+                        self._send_json(201, res)
+                        return
+                    if parts[4] == "cancel" and method == "POST":
+                        with state.lock:
+                            pipe = state.project_pipelines.get((pid, pipe_id))
+                            if pipe is not None:
+                                pipe["status"] = "canceled"
+                                res = copy.deepcopy(pipe)
+                            else:
+                                res = {"id": pipe_id, "project_id": pid, "status": "canceled"}
+                        self._send_json(200, res)
                         return
 
-                # /projects/<pid>/jobs/<job_id>/trace | retry | cancel
+                # GET /projects/<pid>/jobs/<job_id>
+                if len(parts) == 4 and parts[2] == "jobs" and parts[3].isdigit() and method == "GET":
+                    job_id = int(parts[3])
+                    with state.lock:
+                        found_job = None
+                        for (jpid, _), jlist in state.jobs.items():
+                            if jpid == pid:
+                                for j in jlist:
+                                    if j["id"] == job_id:
+                                        found_job = copy.deepcopy(j)
+                                        break
+                    if found_job is None:
+                        self._send_json(404, {"message": "404 Job Not Found"})
+                        return
+                    self._send_json(200, found_job)
+                    return
+
+                # /projects/<pid>/jobs/<job_id>/trace | play | retry | cancel
                 if len(parts) == 5 and parts[2] == "jobs" and parts[3].isdigit():
                     job_id = int(parts[3])
                     if parts[4] == "trace" and method == "GET":
@@ -851,7 +1108,31 @@ def make_handler(state: MockState):
                                 "\x1b[31mFAIL\x1b[0m unit_test_stream_tail\nAssertion failed at line 42\n",
                             )
                             return
+                        if job_id == 9501:
+                            self._send_text(
+                                200,
+                                "\x1b[32mDEPLOY_STAGING_TRACE_OK\x1b[0m\nDeploying release to staging...\n",
+                            )
+                            return
                         self._send_text(404, "Not found")
+                        return
+                    if parts[4] == "play" and method == "POST":
+                        with state.lock:
+                            updated = None
+                            for (jpid, pipe_id), jlist in state.jobs.items():
+                                if jpid == pid:
+                                    for j in jlist:
+                                        if j["id"] == job_id:
+                                            j["status"] = "pending"
+                                            updated = copy.deepcopy(j)
+                                            pipe = state.project_pipelines.get((pid, pipe_id))
+                                            if pipe is not None and pipe.get("status") == "manual":
+                                                pipe["status"] = "running"
+                                            break
+                        if updated is None:
+                            self._send_json(404, {"message": "404 Job Not Found"})
+                            return
+                        self._send_json(200, updated)
                         return
                     if parts[4] == "retry" and method == "POST":
                         self._send_json(201, {"id": job_id, "project_id": pid, "status": "pending"})
@@ -860,6 +1141,134 @@ def make_handler(state: MockState):
                         self._send_json(200, {"id": job_id, "project_id": pid, "status": "canceled"})
                         return
 
+                # /projects/<pid>/issues (GET list, POST create)
+                if len(parts) == 3 and parts[2] == "issues":
+                    if method == "GET":
+                        with state.lock:
+                            proj_issues = [copy.deepcopy(it) for (p, _), it in state.issues.items() if p == pid]
+                        filtered = self._filter_issues(proj_issues, query)
+                        self._send_json(
+                            200,
+                            filtered,
+                            {
+                                "x-total": str(len(filtered)),
+                                "x-total-pages": "1",
+                                "x-next-page": "",
+                                "x-prev-page": "",
+                            },
+                        )
+                        return
+                    if method == "POST":
+                        title = str((body or {}).get("title", "")).strip() if isinstance(body, dict) else ""
+                        if not title:
+                            self._send_json(400, {"message": "title is missing"})
+                            return
+                        raw_labels = (body or {}).get("labels", "") if isinstance(body, dict) else ""
+                        labels_list = (
+                            [s.strip() for s in str(raw_labels).split(",") if s.strip()]
+                            if isinstance(raw_labels, str) and raw_labels.strip()
+                            else []
+                        )
+                        with state.lock:
+                            state.next_issue_iid += 1
+                            new_iid = state.next_issue_iid
+                            proj_path = next((p["path_with_namespace"] for p in state.projects if p["id"] == pid), "alice/demo-repo")
+                            created = {
+                                "id": pid * 100 + new_iid,
+                                "iid": new_iid,
+                                "project_id": pid,
+                                "title": title,
+                                "description": str((body or {}).get("description", "")),
+                                "state": "opened",
+                                "labels": labels_list,
+                                "author": copy.deepcopy(state.user),
+                                "assignees": [],
+                                "milestone": None,
+                                "user_notes_count": 0,
+                                "web_url": f"https://gitlab.mock.local/{proj_path}/-/issues/{new_iid}",
+                                "references": {"full": f"{proj_path}#{new_iid}"},
+                                "created_at": "2026-12-10T16:20:00Z",
+                                "updated_at": "2026-12-10T16:20:00Z",
+                            }
+                            state.issues[(pid, new_iid)] = created
+                            state.issue_discussions[(pid, new_iid)] = []
+                            res = copy.deepcopy(created)
+                        self._send_json(201, res)
+                        return
+
+                # /projects/<pid>/issues/<iid>[/discussions[/<did>/notes]]
+                if len(parts) >= 4 and parts[2] == "issues" and parts[3].isdigit():
+                    iid = int(parts[3])
+                    key = (pid, iid)
+                    with state.lock:
+                        iss = state.issues.get(key)
+                    if iss is None:
+                        self._send_json(404, {"message": "404 Issue Not Found"})
+                        return
+                    if len(parts) == 4:
+                        if method == "GET":
+                            with state.lock:
+                                self._send_json(200, copy.deepcopy(state.issues[key]))
+                            return
+                        if method == "PUT":
+                            with state.lock:
+                                cur = state.issues[key]
+                                if isinstance(body, dict):
+                                    if body.get("state_event") == "close":
+                                        cur["state"] = "closed"
+                                    elif body.get("state_event") == "reopen":
+                                        cur["state"] = "opened"
+                                res = copy.deepcopy(cur)
+                            self._send_json(200, res)
+                            return
+                    if parts[4] == "discussions":
+                        if len(parts) == 5 and method == "GET":
+                            with state.lock:
+                                discs = copy.deepcopy(state.issue_discussions.get(key, []))
+                            self._send_json(200, discs, {"x-next-page": ""})
+                            return
+                        if len(parts) == 5 and method == "POST":
+                            with state.lock:
+                                state.next_disc_id += 1
+                                state.next_note_id += 1
+                                did = f"iss_disc_new_{state.next_disc_id}"
+                                note = {
+                                    "id": state.next_note_id,
+                                    "type": "DiscussionNote",
+                                    "body": str((body or {}).get("body", "")),
+                                    "author": copy.deepcopy(state.user),
+                                    "created_at": "2026-12-10T16:25:00Z",
+                                    "system": False,
+                                    "resolvable": False,
+                                    "resolved": False,
+                                }
+                                disc = {"id": did, "individual_note": False, "notes": [note]}
+                                state.issue_discussions.setdefault(key, []).append(disc)
+                                state.issues[key]["user_notes_count"] += 1
+                            self._send_json(201, disc)
+                            return
+                        if len(parts) == 7 and parts[6] == "notes" and method == "POST":
+                            did = unquote(parts[5])
+                            with state.lock:
+                                for d in state.issue_discussions.get(key, []):
+                                    if d["id"] == did:
+                                        state.next_note_id += 1
+                                        note = {
+                                            "id": state.next_note_id,
+                                            "type": "DiscussionNote",
+                                            "body": str((body or {}).get("body", "")),
+                                            "author": copy.deepcopy(state.user),
+                                            "created_at": "2026-12-10T16:26:00Z",
+                                            "system": False,
+                                            "resolvable": False,
+                                            "resolved": False,
+                                        }
+                                        d["notes"].append(note)
+                                        state.issues[key]["user_notes_count"] += 1
+                                        self._send_json(201, note)
+                                        return
+                            self._send_json(404, {"message": "Discussion not found"})
+                            return
             self._send_json(404, {"message": f"Unhandled mock route: {method} {path}"})
 
         def _filter_mrs(self, items: list[dict], query: dict) -> list[dict]:
@@ -883,6 +1292,24 @@ def make_handler(state: MockState):
                 out.sort(key=lambda m: m["title"].lower(), reverse=reverse)
             else:
                 out.sort(key=lambda m: m["updated_at"], reverse=reverse)
+            return out
+
+        def _filter_issues(self, items: list[dict], query: dict) -> list[dict]:
+            st = query.get("state", "opened")
+            search = str(query.get("search", "")).lower()
+            out = []
+            for it in items:
+                if st != "all" and it["state"] != st:
+                    continue
+                if search and search not in it["title"].lower() and search not in it["description"].lower():
+                    continue
+                out.append(it)
+            order_by = query.get("order_by", "updated_at")
+            reverse = query.get("sort", "desc") != "asc"
+            if order_by == "title":
+                out.sort(key=lambda it: it["title"].lower(), reverse=reverse)
+            else:
+                out.sort(key=lambda it: it["updated_at"], reverse=reverse)
             return out
 
         def do_GET(self) -> None:

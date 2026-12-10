@@ -1,14 +1,14 @@
 --!strict
--- Window half entry for tern-glab-tui: lightweight command and GitLab MR link router.
+-- Window half entry for tern-glab-tui: lightweight command and GitLab link router.
 
-local BLOCK_KIND = "tern-glab-tui.mrs"
+local BLOCK_KIND = "tern-glab-tui.gitlab"
 local BYPASS_SUFFIX = "#tern-glab-browser"
 
 tern.command({
 	id = "open",
-	title = "GitLab: Merge Requests",
+	title = "GitLab: Open",
 	icon = "merge",
-	group = "GitLab MRs",
+	group = "GitLab",
 	keys = { "alt+shift+cmd+g" },
 	run = function(cx)
 		local focused = cx.session:focused()
@@ -23,7 +23,7 @@ tern.command({
 		end
 		local pane = cx:new_block(BLOCK_KIND, {}, "beside")
 		if pane == nil then
-			cx:toast("error", "Could not open GitLab MRs", "Block " .. BLOCK_KIND .. " is not ready on this host.")
+			cx:toast("error", "Could not open GitLab", "Block " .. BLOCK_KIND .. " is not ready on this host.")
 		end
 	end,
 })
@@ -34,7 +34,7 @@ tern.route.link(function(link, cx)
 		return nil
 	end
 
-	-- Explicit browser open from inside the plugin bypasses MR link interception.
+	-- Explicit browser open from inside the plugin bypasses GitLab link interception.
 	if #raw_url > #BYPASS_SUFFIX and string.sub(raw_url, -#BYPASS_SUFFIX) == BYPASS_SUFFIX then
 		return { url = string.sub(raw_url, 1, -#BYPASS_SUFFIX - 1) }
 	end
@@ -53,13 +53,25 @@ tern.route.link(function(link, cx)
 		base = string.sub(base, 1, q - 1)
 	end
 
-	local authority, project_path, iid, tail =
-		string.match(base, "^https?://([^/%?#@]+)/(.+)/%-/merge_requests/(%d+)(.*)$")
-	if authority == nil then
-		authority, project_path, iid, tail =
-			string.match(base, "^https?://([^/%?#@]+)/(.+)/merge_requests/(%d+)(.*)$")
+	local patterns = {
+		{ "mr", "^https?://([^/%?#@]+)/(.+)/%-/merge_requests/(%d+)(.*)$" },
+		{ "issue", "^https?://([^/%?#@]+)/(.+)/%-/issues/(%d+)(.*)$" },
+		{ "pipeline", "^https?://([^/%?#@]+)/(.+)/%-/pipelines/(%d+)(.*)$" },
+		{ "job", "^https?://([^/%?#@]+)/(.+)/%-/jobs/(%d+)(.*)$" },
+		{ "mr", "^https?://([^/%?#@]+)/(.+)/merge_requests/(%d+)(.*)$" },
+		{ "issue", "^https?://([^/%?#@]+)/(.+)/issues/(%d+)(.*)$" },
+		{ "pipeline", "^https?://([^/%?#@]+)/(.+)/pipelines/(%d+)(.*)$" },
+		{ "job", "^https?://([^/%?#@]+)/(.+)/jobs/(%d+)(.*)$" },
+	}
+	local kind, authority, project_path, iid, tail
+	for _, spec in patterns do
+		local au, pr, id, tl = string.match(base, spec[2])
+		if au ~= nil then
+			kind, authority, project_path, iid, tail = spec[1], au, pr, id, tl
+			break
+		end
 	end
-	if authority == nil or project_path == nil or iid == nil then
+	if kind == nil or authority == nil or project_path == nil or iid == nil or tail == nil then
 		return nil
 	end
 	if tail ~= "" and string.sub(tail, 1, 1) ~= "/" then
@@ -85,17 +97,20 @@ tern.route.link(function(link, cx)
 	end
 
 	local host = string.lower((string.gsub(string.gsub(authority, ":443$", ""), ":80$", "")))
-	local tab = "overview"
-	if tail == "/diffs" or string.sub(tail, 1, 7) == "/diffs/" then
-		tab = "changes"
-	elseif tail == "/commits" or string.sub(tail, 1, 9) == "/commits/" then
-		tab = "commits"
-	elseif tail == "/pipelines" or string.sub(tail, 1, 11) == "/pipelines/" then
-		tab = "pipelines"
+	local tab = ""
+	if kind == "mr" then
+		tab = "overview"
+		if tail == "/diffs" or string.sub(tail, 1, 7) == "/diffs/" then
+			tab = "changes"
+		elseif tail == "/commits" or string.sub(tail, 1, 9) == "/commits/" then
+			tab = "commits"
+		elseif tail == "/pipelines" or string.sub(tail, 1, 11) == "/pipelines/" then
+			tab = "pipelines"
+		end
 	end
 
 	return {
 		block = BLOCK_KIND,
-		args = { host, project_path, iid, tab },
+		args = { host, project_path, iid, tab, kind },
 	}
 end)

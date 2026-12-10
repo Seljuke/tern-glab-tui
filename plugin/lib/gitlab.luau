@@ -822,4 +822,267 @@ function M.retry_pipeline(
 	end)
 end
 
+function M.list_project_pipelines(
+	host: string,
+	project_ref: string | number,
+	params: {
+		status: string?,
+		ref: string?,
+		source: string?,
+		page: number?,
+		per_page: number?,
+	},
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/pipelines"
+	local q: { [string]: any } = {
+		order_by = "id",
+		sort = "desc",
+		page = params.page or 1,
+		per_page = params.per_page or 25,
+	}
+	if type(params.status) == "string" and params.status ~= "" and params.status ~= "all" then
+		q.status = params.status
+	end
+	if type(params.ref) == "string" and params.ref ~= "" then
+		q.ref = params.ref
+	end
+	if type(params.source) == "string" and params.source ~= "" and params.source ~= "all" then
+		q.source = params.source
+	end
+	M.request(host, "GET", path, { query = q }, function(data, meta, err)
+		if err ~= nil then
+			cb(nil, err)
+			return
+		end
+		local headers = if meta ~= nil then meta.headers else {}
+		cb({
+			items = copy_array(data),
+			page = params.page or 1,
+			next_page = parse_opt_int(headers, "x-next-page"),
+			prev_page = parse_opt_int(headers, "x-prev-page"),
+			total = parse_opt_int(headers, "x-total"),
+			total_pages = parse_opt_int(headers, "x-total-pages"),
+		}, nil)
+	end)
+end
+
+function M.get_pipeline(
+	host: string,
+	project_ref: string | number,
+	pipeline_id: number,
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/pipelines/" .. tostring(pipeline_id)
+	M.request(host, "GET", path, nil, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.get_job(host: string, project_ref: string | number, job_id: number, cb: (any?, string?) -> ())
+	local path = "/projects/" .. project_segment(project_ref) .. "/jobs/" .. tostring(job_id)
+	M.request(host, "GET", path, nil, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.cancel_pipeline(
+	host: string,
+	project_ref: string | number,
+	pipeline_id: number,
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/pipelines/" .. tostring(pipeline_id) .. "/cancel"
+	M.request(host, "POST", path, nil, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.play_job(host: string, project_ref: string | number, job_id: number, cb: (any?, string?) -> ())
+	local path = "/projects/" .. project_segment(project_ref) .. "/jobs/" .. tostring(job_id) .. "/play"
+	M.request(host, "POST", path, nil, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.create_pipeline(
+	host: string,
+	project_ref: string | number,
+	ref_name: string,
+	variables: { { key: string, value: string } }?,
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/pipeline"
+	local body: { [string]: any } = { ref = ref_name }
+	if variables ~= nil and #variables > 0 then
+		body.variables = variables
+	end
+	M.request(host, "POST", path, { body = body, allow_401_retry = false }, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.list_issues(
+	host: string,
+	context: { kind: string, path: string?, project_id: number? },
+	params: {
+		state: string?,
+		scope: string?,
+		search: string?,
+		order_by: string?,
+		sort: string?,
+		page: number?,
+		per_page: number?,
+	},
+	cb: (any?, string?) -> ()
+)
+	local api_path: string
+	if context.kind == "project" then
+		if context.project_id ~= nil then
+			api_path = "/projects/" .. tostring(context.project_id) .. "/issues"
+		elseif type(context.path) == "string" and context.path ~= "" then
+			api_path = "/projects/" .. url.encode_component(context.path) .. "/issues"
+		else
+			cb(nil, "Project path is required.")
+			return
+		end
+	elseif context.kind == "group" then
+		if type(context.path) ~= "string" or context.path == "" then
+			cb(nil, "Group path is required.")
+			return
+		end
+		api_path = "/groups/" .. url.encode_component(context.path) .. "/issues"
+	else
+		api_path = "/issues"
+	end
+
+	local q: { [string]: any } = {
+		state = params.state or "opened",
+		scope = params.scope or "all",
+		page = params.page or 1,
+		per_page = params.per_page or 25,
+	}
+	if type(params.search) == "string" and params.search ~= "" then
+		q.search = params.search
+	end
+	local order_by = params.order_by or "updated"
+	q.order_by = if order_by == "updated" then "updated_at" else order_by
+	q.sort = params.sort or "desc"
+
+	M.request(host, "GET", api_path, { query = q }, function(data, meta, err)
+		if err ~= nil then
+			cb(nil, err)
+			return
+		end
+		local headers = if meta ~= nil then meta.headers else {}
+		cb({
+			items = copy_array(data),
+			page = params.page or 1,
+			next_page = parse_opt_int(headers, "x-next-page"),
+			prev_page = parse_opt_int(headers, "x-prev-page"),
+			total = parse_opt_int(headers, "x-total"),
+			total_pages = parse_opt_int(headers, "x-total-pages"),
+		}, nil)
+	end)
+end
+
+function M.get_issue(host: string, project_ref: string | number, iid: number, cb: (any?, string?) -> ())
+	local path = "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid)
+	M.request(host, "GET", path, nil, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.get_issue_discussions(host: string, project_ref: string | number, iid: number, cb: (any?, string?) -> ())
+	local path = "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid) .. "/discussions"
+	local acc: { any } = {}
+
+	local function fetch_page(page: number)
+		M.request(host, "GET", path, { query = { per_page = 100, page = page } }, function(data, meta, err)
+			if err ~= nil then
+				cb(nil, err)
+				return
+			end
+			if type(data) == "table" then
+				for i = 1, #data do
+					table.insert(acc, data[i])
+				end
+			end
+			local next_page = parse_opt_int(if meta ~= nil then meta.headers else nil, "x-next-page")
+			if next_page ~= nil and page < MAX_PAGINATION_PAGES then
+				fetch_page(next_page)
+			else
+				cb({ items = acc, has_more = (next_page ~= nil) }, nil)
+			end
+		end)
+	end
+
+	fetch_page(1)
+end
+
+function M.create_issue(
+	host: string,
+	project_ref: string | number,
+	fields: { title: string, description: string?, labels: string? },
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/issues"
+	local body: { [string]: any } = {
+		title = fields.title,
+		description = fields.description or "",
+	}
+	if type(fields.labels) == "string" and fields.labels ~= "" then
+		body.labels = fields.labels
+	end
+	M.request(host, "POST", path, { body = body, allow_401_retry = false }, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.update_issue(
+	host: string,
+	project_ref: string | number,
+	iid: number,
+	fields: { [string]: any },
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid)
+	M.request(host, "PUT", path, { body = fields }, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.create_issue_discussion(
+	host: string,
+	project_ref: string | number,
+	iid: number,
+	body_text: string,
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid) .. "/discussions"
+	M.request(host, "POST", path, { body = { body = body_text } }, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
+function M.reply_issue_discussion(
+	host: string,
+	project_ref: string | number,
+	iid: number,
+	discussion_id: string,
+	body_text: string,
+	cb: (any?, string?) -> ()
+)
+	local path = "/projects/"
+		.. project_segment(project_ref)
+		.. "/issues/"
+		.. tostring(iid)
+		.. "/discussions/"
+		.. url.encode_component(discussion_id)
+		.. "/notes"
+	M.request(host, "POST", path, { body = { body = body_text } }, function(data, _meta, err)
+		cb(data, err)
+	end)
+end
+
 return M

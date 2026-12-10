@@ -110,7 +110,7 @@ fail() {
 	if [ -S "$CTL_SOCK" ]; then
 		take_shot "fail-debug" >/dev/null 2>&1 || true
 		echo "--- tab_changes / main children ---" >&2
-		ctl tree "[data-surface='plugin.tern-glab-tui.mrs'] > *" 2>/dev/null | jq -c '[.nodes[]? | {cls: .class, id: .attrs["data-id"], text: .text}]' >&2 || true
+		ctl tree "[data-surface='plugin.tern-glab-tui.gitlab'] > *" 2>/dev/null | jq -c '[.nodes[]? | {cls: .class, id: .attrs["data-id"], text: .text}]' >&2 || true
 		ctl tree "[data-id='main.tab_changes'] *" 2>/dev/null | jq -c '[.nodes[]? | {id: .attrs["data-id"], text: .text}] | .[0:25]' >&2 || true
 	fi
 	if [ -n "${MOCK_ORIGIN:-}" ]; then
@@ -132,7 +132,7 @@ wait_expect() {
 	local limit=${2:-40}
 	local i=0
 	while [ $i -lt "$limit" ]; do
-		if ctl tree "[data-surface='plugin.tern-glab-tui.mrs'] *" 2>/dev/null \
+		if ctl tree "[data-surface='plugin.tern-glab-tui.gitlab'] *" 2>/dev/null \
 			| jq -e --arg t "$text" 'any(.nodes[]?; (.text // "") | contains($t))' >/dev/null 2>&1; then
 			return 0
 		fi
@@ -269,7 +269,7 @@ if [ "$(ctl tree "[role='dialog']" 2>/dev/null | jq -r '.count // 0' 2>/dev/null
 	ctl key Escape >/dev/null 2>&1 || true
 	sleep 0.3
 fi
-# Zoom the GitLab MRs pane to fill the 1280x860 window cleanly
+# Zoom the GitLab pane to fill the 1280x860 window cleanly
 ctl plugins run toggle_zoom >/dev/null 2>&1 || ctl key Meta+Shift+Enter >/dev/null 2>&1 || true
 wait_expect "Add streaming trace support"
 wait_expect "Ready to merge feature"
@@ -500,7 +500,7 @@ wait_expect "Ready to merge feature"
 wait_selector "[data-id='main.tab_changes']"
 ctl plugins run close_pane >/dev/null 2>&1 || ctl key Meta+w >/dev/null
 sleep 0.3
-pass "trusted GitLab MR /diffs link opened in a new GitLab MRs block on Changes tab"
+pass "trusted GitLab MR /diffs link opened in a new GitLab block on Changes tab"
 
 mock_api POST /__reset_requests >/dev/null
 ctl click "[data-id='main.tab_overview.desc_card'] a[href*='evil.example.com']" meta >/dev/null
@@ -576,9 +576,232 @@ ctl key Escape >/dev/null
 ctl dblclick "[data-id='main.mr_table'] .sf-tbl-row[data-key='501:102']" >/dev/null
 wait_expect "Dedicated MR for verifying PUT /merge payload"
 sleep 0.9
-pane_txt=$(ctl tree "[data-surface='plugin.tern-glab-tui.mrs']" | jq -r '[.nodes[]?.text // empty] | join(" ")')
+pane_txt=$(ctl tree "[data-surface='plugin.tern-glab-tui.gitlab']" | jq -r '[.nodes[]?.text // empty] | join(" ")')
 echo "$pane_txt" | grep -q "Ready to merge feature" || fail "stale delayed !101 response corrupted !102 view!"
 pass "delayed A->B response safely discarded without corrupting active MR"
+
+# Scenario 17: Repo Pipelines list, status/ref filters, and non-project guard
+ctl key Escape >/dev/null
+wait_expect "Add streaming trace support"
+ctl key Tab >/dev/null
+wait_expect "#8501"
+wait_expect "#8502"
+wait_expect "release/v1"
+take_shot "06-repo-pipelines"
+
+# Status filter (5 = manual) and back to all (1)
+mock_api POST /__reset_requests >/dev/null
+ctl key 5 >/dev/null
+sleep 0.4
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; (.path | endswith("/pipelines")) and .query.status == "manual")' >/dev/null \
+	|| fail "pipelines status=manual filter not sent: $reqs"
+ctl key 1 >/dev/null
+wait_expect "release/v1"
+
+# Ref filter (/ + "main" + Enter + Escape clear)
+mock_api POST /__reset_requests >/dev/null
+ctl key "/" >/dev/null
+ctl type '"main"' >/dev/null
+ctl key Enter >/dev/null
+sleep 0.4
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; (.path | endswith("/pipelines")) and .query.ref == "main")' >/dev/null \
+	|| fail "pipelines ref=main filter not sent: $reqs"
+ctl key Escape >/dev/null
+wait_expect "release/v1"
+
+# Global scope guard -> shows project prompt and issues ZERO /pipelines requests
+mock_api POST /__reset_requests >/dev/null
+ctl key g >/dev/null
+wait_selector "[data-id='layer.switcher']"
+ctl key Enter >/dev/null
+wait_expect "Select a project for pipelines"
+reqs=$(mock_api GET /__requests)
+pipe_hits=$(echo "$reqs" | jq '[.[] | select(.path | contains("/pipelines"))] | length')
+[ "$pipe_hits" = "0" ] || fail "global pipelines scope made invalid /pipelines requests: $reqs"
+
+# Switch back to alice/demo-repo
+ctl key g >/dev/null
+wait_selector "[data-id='layer.switcher']"
+ctl type '"demo-repo"' >/dev/null
+sleep 0.5
+ctl key Enter >/dev/null
+wait_expect "#8501"
+pass "Repo Pipelines list, status/ref filters, and non-project guard verified"
+
+# Scenario 18: Pipeline detail, Play manual job, Cancel pipeline, Run Pipeline modal + var validation
+ctl dblclick "[data-id='main.pipe_table'] .sf-tbl-row[data-key='8501']" >/dev/null
+wait_expect "deploy-staging"
+wait_expect "smoke"
+take_shot "07-pipeline-detail"
+
+# Trigger Play on manual job #9501
+mock_api POST /__reset_requests >/dev/null
+ctl click "[data-id='main.pipe_jobs_table'] .sf-tbl-row[data-key='9501'] .sf-button" >/dev/null
+sleep 0.5
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; .method == "POST" and .path == "/api/v4/projects/501/jobs/9501/play")' >/dev/null \
+	|| fail "manual job Play POST missing: $reqs"
+wait_expect "Running"
+
+# Cancel pipeline via Shift+x confirm
+mock_api POST /__reset_requests >/dev/null
+ctl key Shift+x >/dev/null
+wait_selector "[data-id='layer.confirm']"
+ctl key Enter >/dev/null
+sleep 0.5
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; .method == "POST" and .path == "/api/v4/projects/501/pipelines/8501/cancel")' >/dev/null \
+	|| fail "pipeline cancel POST missing: $reqs"
+wait_expect "canceled"
+
+# Back to Pipelines list, open Run Pipeline modal (n), test invalid var line rejected with 0 HTTP calls
+ctl key Escape >/dev/null
+wait_expect "#8501"
+mock_api POST /__reset_requests >/dev/null
+ctl key n >/dev/null
+wait_selector "[data-id='layer.run_pipeline']"
+ctl key Tab >/dev/null
+ctl type '"BADLINE"' >/dev/null
+ctl key Meta+Enter >/dev/null
+sleep 0.4
+reqs=$(mock_api GET /__requests)
+create_hits=$(echo "$reqs" | jq '[.[] | select(.method == "POST" and (.path | endswith("/pipeline")))] | length')
+[ "$create_hits" = "0" ] || fail "malformed variable line BADLINE was not rejected client-side: $reqs"
+
+# Re-open Run Pipeline modal cleanly, enter DEPLOY_ENV=staging, submit -> drills down into #8503
+ctl key Escape >/dev/null
+sleep 0.2
+ctl key n >/dev/null
+wait_selector "[data-id='layer.run_pipeline']"
+ctl key Tab >/dev/null
+ctl type '"DEPLOY_ENV=staging"' >/dev/null
+ctl key Meta+Enter >/dev/null
+wait_expect "#8503"
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; .method == "POST" and .path == "/api/v4/projects/501/pipeline" and .body.ref == "main" and .body.variables[0].key == "DEPLOY_ENV" and .body.variables[0].value == "staging")' >/dev/null \
+	|| fail "create pipeline POST payload wrong: $reqs"
+ctl key Escape >/dev/null
+wait_expect "#8503"
+pass "Pipeline detail, Play manual job, Cancel confirm, and Run Pipeline modal verified"
+
+# Scenario 19: Issues list, filters, and Create Issue modal
+ctl key Tab >/dev/null
+wait_expect "Track streaming tail memory ceiling"
+take_shot "08-issues-list"
+
+# Issue search & state filter
+mock_api POST /__reset_requests >/dev/null
+ctl key "/" >/dev/null
+ctl type '"streaming"' >/dev/null
+ctl key Enter >/dev/null
+sleep 0.4
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; (.path | endswith("/issues")) and .query.search == "streaming")' >/dev/null \
+	|| fail "issue search query not sent: $reqs"
+ctl key Escape >/dev/null
+sleep 0.3
+ctl key 2 >/dev/null
+sleep 0.4
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; (.path | endswith("/issues")) and .query.state == "closed")' >/dev/null \
+	|| fail "issue state=closed filter not sent: $reqs"
+ctl key 1 >/dev/null
+wait_expect "Track streaming tail memory ceiling"
+
+# Open Create Issue modal (n), Tab across title -> labels -> body, Meta+Enter submit -> opens #12
+mock_api POST /__reset_requests >/dev/null
+ctl key n >/dev/null
+wait_selector "[data-id='layer.create_issue']"
+ctl type '"Fix pipeline retry race"' >/dev/null
+ctl key Tab >/dev/null
+ctl type '"bug,ui"' >/dev/null
+ctl key Tab >/dev/null
+ctl type '"Details with **bold** text"' >/dev/null
+ctl key Meta+Enter >/dev/null
+wait_expect "Fix pipeline retry race"
+wait_expect "#12"
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; .method == "POST" and .path == "/api/v4/projects/501/issues" and .body.title == "Fix pipeline retry race" and .body.labels == "bug,ui" and .body.description == "Details with **bold** text")' >/dev/null \
+	|| fail "create issue POST payload wrong: $reqs"
+ctl key Escape >/dev/null
+wait_expect "Track streaming tail memory ceiling"
+pass "Issues list, filters, and Create Issue modal verified"
+
+# Scenario 20: Issue detail, safe Markdown, comment/reply, Close & Reopen
+ctl dblclick "[data-id='main.issue_table'] .sf-tbl-row[data-key='501:11']" >/dev/null
+wait_expect "Investigate rolling buffer behavior"
+wait_expect "image: issue-leak"
+wait_expect "Reproduced on large CI job log."
+stats=$(mock_api GET /__stats)
+[ "$(echo "$stats" | jq -r '.image_leak_hits')" = "0" ] || fail "issue remote image was fetched!"
+run_cnt=$(ctl tree "[data-id='main.desc_card'] .code-run" 2>/dev/null | jq -r '.count // 0')
+[ "$run_cnt" = "0" ] || fail "untrusted issue markdown rendered a Run button!"
+
+# Toggle system notes
+ctl key s >/dev/null
+wait_expect "added ~bug label"
+ctl key s >/dev/null
+
+# Post comment
+ctl key c >/dev/null
+wait_selector "[data-id='layer.comment']"
+ctl type '"Investigating root cause"' >/dev/null
+ctl key Meta+Enter >/dev/null
+wait_expect "Investigating root cause"
+
+# Reply to iss_disc_1
+ctl click "[data-id='main.disc_iss_disc_1.end.reply_btn']" >/dev/null
+wait_selector "[data-id='layer.reply']"
+ctl type '"Repro confirmed locally"' >/dev/null
+ctl key Meta+Enter >/dev/null
+wait_expect "Repro confirmed locally"
+take_shot "09-issue-detail"
+
+# Close & Reopen issue via Shift+x confirm
+mock_api POST /__reset_requests >/dev/null
+ctl key Shift+x >/dev/null
+wait_selector "[data-id='layer.confirm']"
+ctl key Enter >/dev/null
+wait_expect "Closed"
+ctl key Shift+x >/dev/null
+wait_selector "[data-id='layer.confirm']"
+ctl key Enter >/dev/null
+wait_expect "Open"
+reqs=$(mock_api GET /__requests)
+echo "$reqs" | jq -e 'any(.[]; .method == "PUT" and .path == "/api/v4/projects/501/issues/11" and .body.state_event == "close")' >/dev/null || fail "issue close PUT missing"
+echo "$reqs" | jq -e 'any(.[]; .method == "PUT" and .path == "/api/v4/projects/501/issues/11" and .body.state_event == "reopen")' >/dev/null || fail "issue reopen PUT missing"
+ctl key Escape >/dev/null
+wait_expect "Track streaming tail memory ceiling"
+pass "Issue detail, safe Markdown, comment/reply, and Close/Reopen verified"
+
+# Scenario 21: Clickable Issue, Pipeline, and Job links from MR !101
+ctl key Tab >/dev/null
+wait_expect "Add streaming trace support"
+ctl dblclick "[data-id='main.mr_table'] .sf-tbl-row[data-key='501:101']" >/dev/null
+wait_expect "Introduces rolling 512 KiB tail"
+
+ctl click "[data-id='main.tab_overview.desc_card'] a[href*='/-/issues/11']" meta >/dev/null
+wait_expect "Investigate rolling buffer behavior"
+ctl plugins run close_pane >/dev/null 2>&1 || ctl key Meta+w >/dev/null
+sleep 0.3
+
+ctl click "[data-id='main.tab_overview.desc_card'] a[href*='/-/pipelines/8501']" meta >/dev/null
+wait_selector "[data-id='main.pipe_jobs_table']"
+wait_expect "deploy-staging"
+ctl plugins run close_pane >/dev/null 2>&1 || ctl key Meta+w >/dev/null
+sleep 0.3
+
+ctl click "[data-id='main.tab_overview.desc_card'] a[href*='/-/jobs/9501']" meta >/dev/null
+wait_selector "[data-id='layer.job_log']"
+wait_selector "[data-id='layer.job_log.trace']"
+ctl click "[data-id='layer.job_log.end.copy_btn']" >/dev/null
+sleep 0.3
+pbpaste | grep -q "DEPLOY_STAGING_TRACE_OK" || fail "job link log drawer missing DEPLOY_STAGING_TRACE_OK"
+ctl plugins run close_pane >/dev/null 2>&1 || ctl key Meta+w >/dev/null
+sleep 0.3
+pass "clickable Issue, Pipeline, and Job links opened native Tern blocks cleanly"
 
 # Verify zero Luau/runtime/CSS errors in sandbox logs
 if grep -E '(runtime error|syntax error|duplicate child key|plugin style sheet has errors|hook exceeded its budget)' \

@@ -7,17 +7,17 @@ local url = require("./url")
 
 local M = {}
 
-local function pipeline_dot(status: string?): (string, string)
+function M.pipeline_dot(status: string?): (string, string)
 	if status == "success" then
 		return "success", "Passed"
 	elseif status == "failed" then
 		return "error", "Failed"
 	elseif status == "running" then
 		return "info", "Running"
-	elseif status == "pending" or status == "created" or status == "waiting_for_resource" then
+	elseif status == "pending" or status == "created" or status == "waiting_for_resource" or status == "preparing" then
 		return "warning", "Pending"
 	elseif status == "canceled" or status == "skipped" then
-		return "muted", status
+		return "muted", tostring(status)
 	elseif status == "manual" then
 		return "accent", "Manual"
 	end
@@ -36,7 +36,7 @@ local function mr_status_cell(mr: any): { text: string, dot: string }
 	end
 	local hp = mr.head_pipeline
 	if type(hp) == "table" and type(hp.status) == "string" then
-		local tone, lbl = pipeline_dot(hp.status)
+		local tone, lbl = M.pipeline_dot(hp.status)
 		return { text = lbl, dot = tone }
 	end
 	return { text = "Open", dot = "success" }
@@ -51,11 +51,8 @@ local function context_button_label(state: any): (string, string)
 	return "All projects", "globe"
 end
 
-function M.render(state: any, _cx: any): { main: any, dock: any }
+function M.render_chrome(state: any, opts: { title: string, busy: boolean }): { any }
 	local ui = tern.ui
-	local now_unix = os.time()
-
-	-- Head row
 	local ctx_label, ctx_icon = context_button_label(state)
 	local who_parts: { string } = {}
 	if type(state.host) == "string" and state.host ~= "" then
@@ -68,7 +65,7 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 
 	local head = ui.node("row", { key = "head", justify = "between", align = "center", wrap = true }, {
 		ui.node("row", { key = "left", gap = "sm", align = "center", wrap = true }, {
-			ui.text({ ui.span("Merge Requests", "title") }),
+			ui.text({ ui.span(opts.title, "title") }),
 			ui.button(ctx_label, {
 				key = "context_btn",
 				icon = ctx_icon,
@@ -82,7 +79,7 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 				key = "refresh_btn",
 				icon = "repeat",
 				keys = { "r" },
-				busy = state.list_loading,
+				busy = opts.busy,
 				actions = { click = "refresh" },
 			}),
 			ui.button("", {
@@ -95,6 +92,25 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			}),
 		}),
 	})
+
+	local section_tabs = ui.node("tabs", {
+		key = "section_tabs",
+		variant = "underline",
+		active = state.view_section or "mrs",
+		items = {
+			{ id = "mrs", label = "Merge Requests" },
+			{ id = "pipelines", label = "Pipelines" },
+			{ id = "issues", label = "Issues" },
+		},
+	})
+
+	return { head, section_tabs }
+end
+
+function M.render(state: any, _cx: any): { main: any, dock: any }
+	local ui = tern.ui
+	local now_unix = os.time()
+	local chrome = M.render_chrome(state, { title = "GitLab", busy = state.list_loading })
 
 	-- Toolbar row
 	local toolbar = ui.node("row", { key = "toolbar", gap = "sm", align = "center", wrap = true }, {
@@ -133,7 +149,7 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 		}),
 	})
 
-	local main_children: { any } = { head, toolbar }
+	local main_children: { any } = { chrome[1], chrome[2], toolbar }
 
 	-- 4-state body
 	if state.list_loading and #state.mrs == 0 and state.list_error == nil then
@@ -300,6 +316,8 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 
 	local dock = ui.col({
 		ui.text({
+			ui.span("Tab", "key"),
+			ui.span(" section · ", "muted"),
 			ui.span("j/k", "key"),
 			ui.span(" move · ", "muted"),
 			ui.span("Enter", "key"),

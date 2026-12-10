@@ -5,11 +5,11 @@ Repository guidance for coding agents working on `tern-glab-tui` (a native [Tern
 ## Architecture & Layout
 
 ```text
-plugin.toml                 # Tern manifest (schema = 1, block id = "mrs")
+plugin.toml                 # Tern manifest (schema = 1, block id = "gitlab")
 plugin/
   host.luau                 # Host daemon half: block lifecycle, async guards, mutations, timers
-  window.luau               # Window half: palette command + MR link router (50 ms load budget)
-  styles.css                # Scoped CSS under [data-surface='plugin.tern-glab-tui.mrs']
+  window.luau               # Window half: palette command + GitLab link router (50 ms load budget)
+  styles.css                # Scoped CSS under [data-surface='plugin.tern-glab-tui.gitlab']
   lib/
     utf16.luau              # Pure: UTF-16 code-unit offsets for Tern input/editor
     url.luau                # Pure: RFC 3986 encoding, remote/MR URL parsing, image stripping, UTC age
@@ -17,8 +17,10 @@ plugin/
     state.luau              # Pure: state shape, canonical node IDs (M.IDS), key/event dispatcher
     auth.luau               # Host I/O: trusted glab host profiles, RAM token cache, git detection
     gitlab.luau             # Host I/O: GitLab REST v4 client over tern.fetch
-    view_list.luau          # TSP view: MR list screen
+    view_list.luau          # TSP view: shared chrome + MR list screen
     view_detail.luau        # TSP view: MR detail (Overview, Changes, Commits, Pipelines)
+    view_pipelines.luau     # TSP view: repo Pipelines list & detail
+    view_issues.luau        # TSP view: Issues list & detail
     view_overlays.luau      # TSP view: modal dialogs & drawers
 scripts/
   test-e2e.sh               # Isolated sandboxed desktop Tern E2E suite
@@ -53,7 +55,7 @@ tests/
   - Job log fetches must stream via `tern.fetch` `opts.stream` into a bounded tail (512 KiB) so logs >16 MiB never hit Tern's buffered-body cap.
 - **Key precedence (`state.luau`):** Always enforce `1) open select menu → 2) focused text field → 3) active modal overlay → 4) view shortcuts` so typing inside editors/comboboxes never triggers MR mutations.
 - **Async isolation (`host.luau`):** Check `is_current(...)` (pane alive, not stopped, host unchanged, monotonic `req_seq` matches) before any state write, `cx:render()`, `cx:toast()`, `cx:copy()`, `cx:open()`, or timer re-arm. Preserve existing section data during background/post-mutation refreshes (stale-while-revalidate).
-- **Styles (`plugin/styles.css`):** Scope every selector under `[data-surface='plugin.tern-glab-tui.mrs']`. Use Tern theme variables only (`--t1..--t4`, `--l1..--l2`, `--ok`, `--warn`, `--bad`, `--accent`, `--card`, `--sf-lh`); no literal hex colors, `cursor` overrides, or unsupported CSS at-rules (`@container`, `@import`).
+- **Styles (`plugin/styles.css`):** Scope every selector under `[data-surface='plugin.tern-glab-tui.gitlab']`. Use Tern theme variables only (`--t1..--t4`, `--l1..--l2`, `--ok`, `--warn`, `--bad`, `--accent`, `--card`, `--sf-lh`); no literal hex colors, `cursor` overrides, or unsupported CSS at-rules (`@container`, `@import`).
 - **API lookup:** Check `tern docs <page>` or generate types with `tern plugin types /tmp/tern-types` before relying on new Tern SDK props or events.
 
 ## Verification

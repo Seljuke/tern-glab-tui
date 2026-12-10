@@ -1,6 +1,6 @@
 # tern-glab-tui
 
-A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing, and managing GitLab merge requests (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls.
+A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing, and managing GitLab merge requests, CI pipelines, and issues (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls.
 
 ## Features
 
@@ -12,7 +12,7 @@ A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing
   - **Commits:** Selectable commit table with full commit message view and SHA copy.
   - **Pipelines:** Pipeline selector (including fork-project pipelines), per-job Retry/Cancel actions, and a bottom ANSI job log drawer that streams large logs into a bounded 512 KiB tail.
 - **MR Actions:** Approve/unapprove, comment, reply, resolve/unresolve threads, inline diff comments, Draft/Ready toggle, Close/Reopen confirmation, and Merge with SHA pinning, squash, delete source branch, and version-aware auto-merge (`auto_merge` on GitLab `>= 17.11`, `merge_when_pipeline_succeeds` on older versions).
-- **Clickable GitLab MR Links:** Clicking any GitLab MR link (`/-/merge_requests/<iid>`, `/merge_requests/<iid>`, including `/diffs`, `/commits`, `/pipelines`) inside Tern opens it directly in a new **GitLab MRs** block beside that pane. Hold **Shift** when clicking to open in the default browser instead.
+- **Clickable GitLab Links:** Clicking any GitLab MR, Issue, Pipeline, or Job link (`/-/merge_requests/<iid>`, `/-/issues/<iid>`, `/-/pipelines/<id>`, `/-/jobs/<id>`, and legacy forms) inside Tern opens it directly in a new **GitLab** block beside that pane. Hold **Shift** when clicking to open in the default browser instead.
 - **Remote-Host Friendly:** All GitLab API requests (`tern.fetch`), `git` remote lookups, and `glab` credential lookups run strictly on the **host daemon**. In remote Tern sessions, your remote machine's network and `glab` auth are used while native UI frames stream to your local Tern window.
 
 ## Prerequisites
@@ -49,19 +49,19 @@ tern plugin list
 You should see:
 
 ```text
-tern-glab-tui 0.1.0 GitLab MRs — 1 blocks, 0 lenses, window  ready
+tern-glab-tui 0.2.0 GitLab — 1 blocks, 0 lenses, window  ready
 ```
 
 ### Remote Tern sessions
 
-- **Host only:** Installing on the remote host exposes **"New GitLab MRs block"** in Command Palette for tabs connected to that host, running all GitLab traffic over the remote host's network.
-- **Host + local window:** Installing on your local Tern machine as well enables the `alt+shift+cmd+g` shortcut and clickable GitLab MR link routing in your local window (links clicked in a remote tab still open the block on that remote host).
+- **Host only:** Installing on the remote host exposes **"New GitLab block"** in Command Palette for tabs connected to that host, running all GitLab traffic over the remote host's network.
+- **Host + local window:** Installing on your local Tern machine as well enables the `alt+shift+cmd+g` shortcut and clickable GitLab link routing in your local window (links clicked in a remote tab still open the block on that remote host).
 
 ## Usage
 
-- Open via Command Palette: **GitLab: Merge Requests** or **New GitLab MRs block**
+- Open via Command Palette: **GitLab: Open** or **New GitLab block**
 - Default shortcut: `Alt+Shift+Cmd+G`
-- `Cmd+Click` (macOS) or `Ctrl+Click` (Windows/Linux) any GitLab MR link in a Tern terminal, file, or chat pane to open it in a new GitLab MRs block (`Shift+Click` opens in the browser instead).
+- `Cmd+Click` (macOS) or `Ctrl+Click` (Windows/Linux) any GitLab MR, Issue, Pipeline, or Job link in a Tern terminal, file, or chat pane to open it in a new GitLab block (`Shift+Click` opens in the browser instead).
 
 ### Keyboard Shortcuts
 
