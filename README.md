@@ -29,13 +29,13 @@ A native [Tern](https://tern.sh) terminal plugin for browsing, reviewing, and ma
 ### From a Git URL
 
 ```sh
-tern plugin install https://github.com/<owner>/tern-glab-tui
+tern plugin install https://github.com/Seljuke/tern-glab-tui
 ```
 
 ### Local development link
 
 ```sh
-git clone <repo-url> tern-glab-tui
+git clone https://github.com/Seljuke/tern-glab-tui.git
 tern plugin link ./tern-glab-tui
 tern plugin list
 ```

@@ -1,0 +1,429 @@
+--!strict
+-- Pure URL encoding, git/GitLab parsing, Markdown image neutralization, and UTC time formatting.
+
+local M = {}
+
+export type GitRemote = {
+	host: string,
+	project_path: string,
+}
+
+export type MrUrl = {
+	scheme: string,
+	host: string,
+	project_path: string,
+	iid: number,
+	tab: string?,
+	fragment: string?,
+}
+
+function M.encode_component(s: string): string
+	return (string.gsub(s, "([^A-Za-z0-9%-_%.~])", function(ch: string): string
+		return string.format("%%%02X", string.byte(ch))
+	end))
+end
+
+function M.build_query(params: { [string]: any }?): string
+	if params == nil then
+		return ""
+	end
+	local keys: { string } = {}
+	for k, v in params do
+		if v ~= nil then
+			table.insert(keys, k)
+		end
+	end
+	if #keys == 0 then
+		return ""
+	end
+	table.sort(keys)
+	local parts = table.create(#keys)
+	for i, k in keys do
+		local v = params[k]
+		local sv = if type(v) == "boolean" then (if v then "true" else "false") else tostring(v)
+		parts[i] = M.encode_component(k) .. "=" .. M.encode_component(sv)
+	end
+	return table.concat(parts, "&")
+end
+
+function M.canonical_host(raw: string?): string?
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	if string.find(raw, "[%s/%?#@\\]") ~= nil then
+		return nil
+	end
+	local lower = string.lower(raw)
+	local name, port = string.match(lower, "^([a-z0-9][a-z0-9%.%-]*):(%d+)$")
+	if name == nil then
+		if string.match(lower, "^[a-z0-9][a-z0-9%.%-]*$") == nil then
+			return nil
+		end
+		name = lower
+	else
+		local pnum = tonumber(port)
+		if pnum == nil or pnum < 1 or pnum > 65535 then
+			return nil
+		end
+	end
+	if name == nil or string.find(name, "%.%.", 1, true) ~= nil then
+		return nil
+	end
+	local last = string.sub(name, -1)
+	if last == "." or last == "-" then
+		return nil
+	end
+	return if port ~= nil then (name .. ":" .. port) else name
+end
+
+local function clean_project_path(raw: string?): string?
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local p = string.gsub(raw, "^/+", "")
+	p = string.gsub(p, "/+$", "")
+	p = string.gsub(p, "%.git$", "")
+	p = string.gsub(p, "/+$", "")
+	if p == "" then
+		return nil
+	end
+	if string.find(p, "[%s%?#@\\]") ~= nil then
+		return nil
+	end
+	if string.find(p, "/", 1, true) == nil then
+		return nil
+	end
+	for seg in string.gmatch(p, "[^/]+") do
+		if seg == "." or seg == ".." then
+			return nil
+		end
+	end
+	if string.find(p, "//", 1, true) ~= nil then
+		return nil
+	end
+	return p
+end
+
+function M.parse_git_remote(raw: string?): GitRemote?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local s = string.match(raw, "^%s*(.-)%s*$")
+	if s == nil or s == "" then
+		return nil
+	end
+
+	local raw_host: string? = nil
+	local raw_path: string? = nil
+
+	if string.sub(s, 1, 6) == "ssh://" then
+		local rest = string.sub(s, 7)
+		local authority, path = string.match(rest, "^([^/%?#]+)/(.+)$")
+		if authority == nil or path == nil then
+			return nil
+		end
+		local at = string.find(authority, "@", 1, true)
+		local hostport = if at ~= nil then string.sub(authority, at + 1) else authority
+		if string.find(hostport, "@", 1, true) ~= nil then
+			return nil
+		end
+		-- Strip SSH port (e.g. gitlab.example.com:2222) to match GitLab web/glab hostname.
+		raw_host = string.gsub(hostport, ":%d+$", "")
+		raw_path = path
+	elseif string.sub(s, 1, 8) == "https://" then
+		local rest = string.sub(s, 9)
+		local authority, path = string.match(rest, "^([^/%?#]+)/(.+)$")
+		if authority == nil or path == nil then
+			return nil
+		end
+		-- Reject embedded credentials/userinfo in HTTPS remotes.
+		if string.find(authority, "@", 1, true) ~= nil then
+			return nil
+		end
+		raw_host = string.gsub(authority, ":443$", "")
+		raw_path = path
+	elseif string.find(s, "://", 1, true) ~= nil then
+		-- Reject http://, git://, file://, and any other non-HTTPS/non-SSH schemes.
+		return nil
+	else
+		-- SCP-style SSH remote: git@host:group/sub/repo.git
+		local user, host, path = string.match(s, "^([A-Za-z0-9._%-]+)@([^:/%?#%s]+):(.+)$")
+		if user == nil or host == nil or path == nil then
+			return nil
+		end
+		raw_host = host
+		raw_path = path
+	end
+
+	local host = M.canonical_host(raw_host)
+	local project_path = clean_project_path(raw_path)
+	if host == nil or project_path == nil then
+		return nil
+	end
+	return { host = host, project_path = project_path }
+end
+
+function M.parse_mr_url(raw: string?): MrUrl?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local s = string.match(raw, "^%s*(.-)%s*$")
+	if s == nil or s == "" then
+		return nil
+	end
+	local base = s
+	local fragment: string? = nil
+	local hash = string.find(s, "#", 1, true)
+	if hash ~= nil then
+		base = string.sub(s, 1, hash - 1)
+		fragment = string.sub(s, hash + 1)
+	end
+	local q = string.find(base, "?", 1, true)
+	if q ~= nil then
+		base = string.sub(base, 1, q - 1)
+	end
+
+	local scheme, authority, proj, iid_str, tail =
+		string.match(base, "^(https?)://([^/%?#@]+)/(.+)/%-/merge_requests/(%d+)(.*)$")
+	if scheme == nil then
+		scheme, authority, proj, iid_str, tail =
+			string.match(base, "^(https?)://([^/%?#@]+)/(.+)/merge_requests/(%d+)(.*)$")
+	end
+	if scheme == nil or authority == nil or proj == nil or iid_str == nil then
+		return nil
+	end
+	if tail ~= "" and string.sub(tail, 1, 1) ~= "/" then
+		return nil
+	end
+	local host = M.canonical_host((string.gsub(string.gsub(authority, ":443$", ""), ":80$", "")))
+	local project_path = clean_project_path(proj)
+	local iid = tonumber(iid_str)
+	if host == nil or project_path == nil or iid == nil or iid < 1 then
+		return nil
+	end
+	local tab = "overview"
+	if tail == "/diffs" or string.sub(tail, 1, 7) == "/diffs/" then
+		tab = "changes"
+	elseif tail == "/commits" or string.sub(tail, 1, 9) == "/commits/" then
+		tab = "commits"
+	elseif tail == "/pipelines" or string.sub(tail, 1, 11) == "/pipelines/" then
+		tab = "pipelines"
+	end
+	return {
+		scheme = string.lower(scheme),
+		host = host,
+		project_path = project_path,
+		iid = iid,
+		tab = tab,
+		fragment = fragment,
+	}
+end
+
+function M.extract_project_path(mr: any): string?
+	if type(mr) ~= "table" then
+		return nil
+	end
+	if type(mr.references) == "table" and type(mr.references.full) == "string" then
+		local stripped = string.gsub(mr.references.full, "!%d+$", "")
+		local p = clean_project_path(stripped)
+		if p ~= nil then
+			return p
+		end
+	end
+	if type(mr.web_url) == "string" then
+		local parsed = M.parse_mr_url(mr.web_url)
+		if parsed ~= nil then
+			return parsed.project_path
+		end
+	end
+	return nil
+end
+
+local function trim(s: string): string
+	return (string.match(s, "^%s*(.-)%s*$") or "")
+end
+
+local function rewrite_line_images(line: string): string
+	-- Rewrite inline Markdown images: ![alt](url) or ![alt](<url> "title")
+	local out = string.gsub(line, "!%[([^%]]*)%]%(%s*(.-)%s*%)", function(alt: string, dest: string): string
+		local clean_alt = trim(alt)
+		local url_part = dest
+		if string.sub(dest, 1, 1) == "<" then
+			local inner = string.match(dest, "^<([^>]+)>")
+			if inner ~= nil then
+				url_part = inner
+			end
+		else
+			url_part = string.match(dest, "^([^%s]+)") or dest
+		end
+		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
+		if url_part ~= "" then
+			return "[" .. label .. "](" .. url_part .. ")"
+		end
+		return "[" .. label .. "]"
+	end)
+
+	-- Rewrite reference-style Markdown images: ![alt][ref] -> [image: alt][ref]
+	out = string.gsub(out, "!%[([^%]]*)%]%[([^%]]*)%]", function(alt: string, ref: string): string
+		local clean_alt = trim(alt)
+		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
+		return "[" .. label .. "][" .. ref .. "]"
+	end)
+
+	-- Rewrite HTML <img ...> tags case-insensitively.
+	out = string.gsub(out, "<[Ii][Mm][Gg]%s+([^>]-)/?>", function(attrs: string): string
+		local src = string.match(attrs, '[Ss][Rr][Cc]%s*=%s*"([^"]*)"')
+			or string.match(attrs, "[Ss][Rr][Cc]%s*=%s*'([^']*)'")
+			or string.match(attrs, "[Ss][Rr][Cc]%s*=%s*([^%s\"'>]+)")
+		local alt = string.match(attrs, '[Aa][Ll][Tt]%s*=%s*"([^"]*)"')
+			or string.match(attrs, "[Aa][Ll][Tt]%s*=%s*'([^']*)'")
+			or ""
+		local clean_alt = trim(alt)
+		local label = if clean_alt ~= "" then ("image: " .. clean_alt) else "image"
+		if src ~= nil and src ~= "" then
+			return "[" .. label .. "](" .. src .. ")"
+		end
+		return "[" .. label .. "]"
+	end)
+
+	return out
+end
+
+function M.strip_remote_images(md: string?): string
+	if type(md) ~= "string" or md == "" then
+		return ""
+	end
+	local out = {}
+	local in_fence: string? = nil
+	local i = 1
+	local n = #md
+	while i <= n do
+		local nl = string.find(md, "\n", i, true)
+		local line: string
+		if nl ~= nil then
+			line = string.sub(md, i, nl - 1)
+			i = nl + 1
+		else
+			line = string.sub(md, i)
+			i = n + 1
+		end
+		local fence = string.match(line, "^%s*(```+)") or string.match(line, "^%s*(~~~+)")
+		if fence ~= nil then
+			local ch = string.sub(fence, 1, 1)
+			if in_fence == nil then
+				in_fence = ch
+			elseif in_fence == ch then
+				in_fence = nil
+			end
+			table.insert(out, line)
+		elseif in_fence ~= nil then
+			table.insert(out, line)
+		else
+			table.insert(out, rewrite_line_images(line))
+		end
+	end
+	if string.sub(md, -1) == "\n" then
+		table.insert(out, "")
+	end
+	return table.concat(out, "\n")
+end
+
+function M.parse_iso_utc(iso_str: string?): number?
+	if type(iso_str) ~= "string" or iso_str == "" then
+		return nil
+	end
+	local ys, ms, ds, hs, mins, ss, rest =
+		string.match(iso_str, "^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)(.*)$")
+	if ys == nil then
+		return nil
+	end
+	local tz = string.gsub(rest or "", "^%.%d+", "")
+	local year = tonumber(ys)
+	local month = tonumber(ms)
+	local day = tonumber(ds)
+	local hour = tonumber(hs)
+	local minute = tonumber(mins)
+	local second = tonumber(ss)
+	if
+		year == nil
+		or month == nil
+		or day == nil
+		or hour == nil
+		or minute == nil
+		or second == nil
+		or month < 1
+		or month > 12
+		or day < 1
+		or day > 31
+		or hour > 23
+		or minute > 59
+		or second > 60
+	then
+		return nil
+	end
+
+	local tz_offset = 0
+	if tz == "Z" or tz == "z" or tz == "" then
+		tz_offset = 0
+	else
+		local sign, tzh, tzm = string.match(tz, "^([%+%-])(%d%d):?(%d%d)$")
+		if sign == nil then
+			return nil
+		end
+		local zh = tonumber(tzh)
+		local zm = tonumber(tzm)
+		if zh == nil or zm == nil or zh > 23 or zm > 59 then
+			return nil
+		end
+		tz_offset = (zh * 3600 + zm * 60) * (if sign == "+" then 1 else -1)
+	end
+
+	-- Civil date to days since 1970-01-01 UTC (Howard Hinnant algorithm).
+	local y = year - (if month <= 2 then 1 else 0)
+	local era = math.floor(y / 400)
+	local yoe = y - era * 400
+	local doy = math.floor((153 * (month + (if month > 2 then -3 else 9)) + 2) / 5) + day - 1
+	local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+	local days = era * 146097 + doe - 719468
+	return days * 86400 + hour * 3600 + minute * 60 + second - tz_offset
+end
+
+function M.format_age(iso_str: string?, now_unix: number?): string
+	local ts = M.parse_iso_utc(iso_str)
+	if ts == nil then
+		return ""
+	end
+	local now = now_unix or os.time()
+	local diff = now - ts
+	if diff < 0 then
+		return "just now"
+	elseif diff < 60 then
+		return tostring(math.floor(diff)) .. "s"
+	elseif diff < 3600 then
+		return tostring(math.floor(diff / 60)) .. "m"
+	elseif diff < 86400 then
+		return tostring(math.floor(diff / 3600)) .. "h"
+	elseif diff < 86400 * 30 then
+		return tostring(math.floor(diff / 86400)) .. "d"
+	elseif diff < 86400 * 365 then
+		return tostring(math.floor(diff / (86400 * 30))) .. "mo"
+	else
+		return tostring(math.floor(diff / (86400 * 365))) .. "y"
+	end
+end
+
+function M.format_duration(secs: number?): string
+	if type(secs) ~= "number" or secs < 0 then
+		return "—"
+	end
+	local s = math.floor(secs + 0.5)
+	if s < 60 then
+		return string.format("%ds", s)
+	elseif s < 3600 then
+		return string.format("%dm %02ds", math.floor(s / 60), s % 60)
+	else
+		return string.format("%dh %02dm", math.floor(s / 3600), math.floor((s % 3600) / 60))
+	end
+end
+
+return M

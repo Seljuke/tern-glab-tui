@@ -1,0 +1,15 @@
+schema = 1
+id = "tern-glab-tui"
+name = "GitLab MRs"
+version = "0.1.0"
+description = "Browse, review, and manage GitLab merge requests in a native Tern pane over the host's network."
+icon = "merge"
+host = "plugin/host.luau"
+window = "plugin/window.luau"
+styles = ["plugin/styles.css"]
+
+[[blocks]]
+id = "mrs"
+title = "GitLab MRs"
+icon = "merge"
+palette = true
