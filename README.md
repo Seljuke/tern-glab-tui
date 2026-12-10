@@ -26,10 +26,16 @@ A native [Tern](https://tern.sh) terminal plugin for browsing, reviewing, and ma
 
 ## Installation
 
-### From a Git URL
+### Quick install
 
 ```sh
-tern plugin install https://github.com/Seljuke/tern-glab-tui
+tern plugin install github.com/Seljuke/tern-glab-tui
+```
+
+You can also paste `github.com/Seljuke/tern-glab-tui` into **Settings › Plugins › Install…**. To update later:
+
+```sh
+tern plugin install github.com/Seljuke/tern-glab-tui --force
 ```
 
 ### Local development link
@@ -55,7 +61,7 @@ tern-glab-tui 0.1.0 GitLab MRs — 1 blocks, 0 lenses, window  ready
 
 - Open via Command Palette: **GitLab: Merge Requests** or **New GitLab MRs block**
 - Default shortcut: `Alt+Shift+Cmd+G`
-- Click any GitLab MR link in a Tern terminal, file, or chat pane to open it in a new GitLab MRs block (`Shift+Click` opens in the browser instead).
+- `Cmd+Click` (macOS) or `Ctrl+Click` (Windows/Linux) any GitLab MR link in a Tern terminal, file, or chat pane to open it in a new GitLab MRs block (`Shift+Click` opens in the browser instead).
 
 ### Keyboard Shortcuts
 
