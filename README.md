@@ -2,6 +2,19 @@
 
 A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing, and managing GitLab merge requests, CI pipelines, and issues (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls.
 
+![GitLab merge request in Tern with a side-by-side diff and an unresolved review thread](screenshots/merge-request-diff.png)
+
+<details>
+<summary>More screenshots: merge requests and pipeline jobs</summary>
+
+![Open merge requests with filters, branches, and pipeline status](screenshots/merge-requests.png)
+
+![GitLab pipeline with a manual staging deployment and a successful smoke test](screenshots/pipeline.png)
+
+All screenshots use the local mock GitLab server from the [end-to-end tests](#development--testing).
+
+</details>
+
 ## Features
 
 - **Native Tern UI (`font = "sans"`):** Full-pane drilldown layout from MR List to MR Detail without an embedded browser or external TUI binary.
