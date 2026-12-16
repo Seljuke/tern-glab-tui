@@ -563,12 +563,21 @@ function M.toggle_draft_title(mr: any): (boolean, string)
 	end
 end
 
-function M.merge_eligibility(mr: any): { can_merge: boolean, reason: string?, needs_auto_merge: boolean }
+function M.merge_eligibility(mr: any): {
+	can_merge: boolean,
+	reason: string?,
+	needs_auto_merge: boolean,
+	can_rebase: boolean?,
+	checking: boolean?,
+}
 	if type(mr) ~= "table" then
 		return { can_merge = false, reason = "MR details not loaded.", needs_auto_merge = false }
 	end
 	if mr.state ~= "opened" then
 		return { can_merge = false, reason = "MR is " .. tostring(mr.state) .. ".", needs_auto_merge = false }
+	end
+	if mr.rebase_in_progress == true then
+		return { can_merge = false, reason = "Rebase in progress.", needs_auto_merge = false }
 	end
 	if mr.draft == true or mr.work_in_progress == true then
 		return { can_merge = false, reason = "MR is marked as Draft.", needs_auto_merge = false }
@@ -577,7 +586,16 @@ function M.merge_eligibility(mr: any): { can_merge: boolean, reason: string?, ne
 		return { can_merge = false, reason = "Resolve merge conflicts first.", needs_auto_merge = false }
 	end
 	local dms = mr.detailed_merge_status
-	if dms == "not_approved" then
+	if dms == "need_rebase" then
+		return {
+			can_merge = false,
+			reason = "Rebase required for a fast-forward merge.",
+			needs_auto_merge = false,
+			can_rebase = true,
+		}
+	elseif dms == "checking" or dms == "unchecked" or dms == "preparing" then
+		return { can_merge = false, reason = "Checking merge status.", needs_auto_merge = false, checking = true }
+	elseif dms == "not_approved" then
 		return { can_merge = false, reason = "Required approvals not met.", needs_auto_merge = false }
 	elseif dms == "discussions_not_resolved" then
 		return { can_merge = false, reason = "Unresolved discussions remain.", needs_auto_merge = false }
@@ -3297,6 +3315,17 @@ function M.handle_event(state: any, ev: any): Intent
 			return { handled = false }
 		elseif act == "approve_toggle" then
 			return trigger_approve_or_unapprove(state)
+		elseif act == "rebase" or act == "rebase_without_pipeline" then
+			local d = state.detail
+			local skip_ci = act == "rebase_without_pipeline"
+			if d == nil or d.mr.status ~= "ok" or state.mutating ~= nil
+				or not M.merge_eligibility(d.mr.data).can_rebase or (skip_ci and not d.can_skip_pipeline) then
+				return { handled = false }
+			end
+			return {
+				handled = true,
+				mutate = { kind = "rebase", project_id = d.project_id or d.project_path, iid = d.iid, skip_ci = skip_ci },
+			}
 		elseif act == "open_merge" then
 			return M.open_merge_overlay(state)
 		elseif act == "open_comment" then

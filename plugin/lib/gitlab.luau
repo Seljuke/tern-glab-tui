@@ -464,8 +464,15 @@ end
 
 function M.get_mr(host: string, project_ref: string | number, iid: number, cb: (any?, string?) -> ())
 	local path = "/projects/" .. project_segment(project_ref) .. "/merge_requests/" .. tostring(iid)
-	M.request(host, "GET", path, nil, function(data, _meta, err)
+	M.request(host, "GET", path, { query = { include_rebase_in_progress = true } }, function(data, _meta, err)
 		cb(data, err)
+	end)
+end
+
+function M.can_skip_pipeline(host: string, project_ref: string | number, cb: (boolean) -> ())
+	M.request(host, "GET", "/projects/" .. project_segment(project_ref), nil, function(project)
+		cb(type(project) == "table"
+			and (project.only_allow_merge_if_pipeline_succeeds == false or project.allow_merge_on_skipped_pipeline == true))
 	end)
 end
 
@@ -674,6 +681,13 @@ function M.unapprove_mr(host: string, project_id: number, iid: number, cb: (any?
 	local path = "/projects/" .. tostring(project_id) .. "/merge_requests/" .. tostring(iid) .. "/unapprove"
 	M.request(host, "POST", path, nil, function(data, _meta, err)
 		cb(data, err)
+	end)
+end
+
+function M.rebase_mr(host: string, project_ref: string | number, iid: number, skip_ci: boolean, cb: (string?) -> ())
+	local path = "/projects/" .. project_segment(project_ref) .. "/merge_requests/" .. tostring(iid) .. "/rebase"
+	M.request(host, "PUT", path, { body = { skip_ci = skip_ci } }, function(_data, _meta, err)
+		cb(err)
 	end)
 end
 

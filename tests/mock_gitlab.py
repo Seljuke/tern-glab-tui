@@ -28,6 +28,7 @@ class MockState:
         self.version = "17.8.7-ee"
         self.delay_rules: list[tuple[str, float]] = []
         self.requests: list[dict] = []
+        self.pending_rebases: set[tuple[int, int]] = set()
         self.image_leak_hits = 0
         self.next_note_id = 9700
         self.next_disc_id = 100
@@ -104,7 +105,7 @@ class MockState:
                 "work_in_progress": False,
                 "has_conflicts": False,
                 "merge_status": "can_be_merged",
-                "detailed_merge_status": "mergeable",
+                "detailed_merge_status": "need_rebase",
                 "source_branch": "feat/merge-target",
                 "target_branch": "main",
                 "sha": "2222102200002222102200002222102200002222",
@@ -137,8 +138,8 @@ class MockState:
                 "draft": False,
                 "work_in_progress": False,
                 "has_conflicts": False,
-                "merge_status": "can_be_merged",
-                "detailed_merge_status": "mergeable",
+                "merge_status": "cannot_be_merged",
+                "detailed_merge_status": "need_rebase",
                 "source_branch": "feat/sha-conflict",
                 "target_branch": "main",
                 "sha": "3333103300003333103300003333103300003333",
@@ -172,7 +173,7 @@ class MockState:
                 "work_in_progress": False,
                 "has_conflicts": False,
                 "merge_status": "can_be_merged",
-                "detailed_merge_status": "mergeable",
+                "detailed_merge_status": "need_rebase",
                 "source_branch": "fix/gateway-timeout",
                 "target_branch": "main",
                 "sha": "5022010000",
@@ -825,10 +826,18 @@ def make_handler(state: MockState):
                 return
 
             # Project routes: /projects/<ref>/...
-            if len(parts) >= 3 and parts[0] == "projects":
+            if len(parts) >= 2 and parts[0] == "projects":
                 pid = state.resolve_project_id(parts[1])
                 if pid is None:
                     self._send_json(404, {"message": "404 Project Not Found"})
+                    return
+
+                if len(parts) == 2 and method == "GET":
+                    self._send_json(200, {
+                        "id": pid,
+                        "only_allow_merge_if_pipeline_succeeds": True,
+                        "allow_merge_on_skipped_pipeline": pid == 501,
+                    })
                     return
 
                 # /projects/<pid>/merge_requests
@@ -862,7 +871,19 @@ def make_handler(state: MockState):
                     if len(parts) == 4:
                         if method == "GET":
                             with state.lock:
-                                self._send_json(200, copy.deepcopy(state.mrs[key]))
+                                res = copy.deepcopy(mr)
+                                if query.get("include_rebase_in_progress") == "true":
+                                    res["rebase_in_progress"] = key in state.pending_rebases
+                                    # Return one in-flight snapshot before the final result.
+                                    if key in state.pending_rebases:
+                                        state.pending_rebases.remove(key)
+                                        if key == (502, 201):
+                                            mr["merge_error"] = "Rebase failed. Please rebase locally"
+                                        else:
+                                            mr["merge_status"] = "can_be_merged"
+                                            mr["detailed_merge_status"] = "mergeable"
+                                            mr["sha"] = mr["diff_refs"]["head_sha"] = f"{iid:040x}"
+                            self._send_json(200, res)
                             return
                         if method == "PUT":
                             with state.lock:
@@ -903,6 +924,11 @@ def make_handler(state: MockState):
                             ap["approvals_left"] = max(0, ap["approvals_required"] - len(ap["approved_by"]))
                             res = copy.deepcopy(ap)
                         self._send_json(201, res)
+                        return
+                    if sub == "rebase" and len(parts) == 5 and method == "PUT":
+                        with state.lock:
+                            state.pending_rebases.add(key)
+                        self._send_json(202, {"rebase_in_progress": True})
                         return
                     if sub == "merge" and len(parts) == 5 and method == "PUT":
                         if key == (501, 103):

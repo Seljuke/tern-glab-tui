@@ -24,6 +24,7 @@ All screenshots use the local mock GitLab server from the [end-to-end tests](#de
   - **Changes:** Resizable file-tree split view (automatically collapses to stacked layout on narrow panes), Tern's native syntax-highlighted `diff` widget (`Auto` / `Unified` / `Split`, line wrap toggle, all-files mode), and a diff-version-pinned inline comment drawer with searchable line picker.
   - **Commits:** Selectable commit table with full commit message view and SHA copy.
   - **Pipelines:** Pipeline selector (including fork-project pipelines), per-job Retry/Cancel actions, and a bottom ANSI job log drawer that streams large logs into a bounded 512 KiB tail.
+  - **Rebase:** When GitLab requires a conflict-free rebase for a fast-forward merge, select **Rebase** or, if project settings allow skipping CI, **Rebase without pipeline**. The pane tracks progress and refreshes the MR when GitLab finishes.
 - **MR Actions:** Approve/unapprove, comment, reply, resolve/unresolve threads, inline diff comments, Draft/Ready toggle, Close/Reopen confirmation, and Merge with SHA pinning, squash, delete source branch, and version-aware auto-merge (`auto_merge` on GitLab `>= 17.11`, `merge_when_pipeline_succeeds` on older versions).
 - **Clickable GitLab Links:** Clicking any GitLab MR, Issue, Pipeline, or Job link (`/-/merge_requests/<iid>`, `/-/issues/<iid>`, `/-/pipelines/<id>`, `/-/jobs/<id>`, and legacy forms) inside Tern opens it directly in a new **GitLab** block beside that pane. Hold **Shift** when clicking to open in the default browser instead.
 - **Remote-Host Friendly:** All GitLab API requests (`tern.fetch`), `git` remote lookups, and `glab` credential lookups run strictly on the **host daemon**. In remote Tern sessions, your remote machine's network and `glab` auth are used while native UI frames stream to your local Tern window.
@@ -62,7 +63,7 @@ tern plugin list
 You should see:
 
 ```text
-tern-glab-tui 0.2.1 GitLab — 1 blocks, 0 lenses, window  ready
+tern-glab-tui 0.3.0 GitLab — 1 blocks, 0 lenses, window  ready
 ```
 
 ### Remote Tern sessions

@@ -1,7 +1,7 @@
 schema = 1
 id = "tern-glab-tui"
 name = "GitLab"
-version = "0.2.1"
+version = "0.3.0"
 description = "Browse, review, and manage GitLab merge requests, CI pipelines, and issues in a native Tern pane over the host's network."
 icon = "merge"
 host = "plugin/host.luau"

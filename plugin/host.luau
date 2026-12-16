@@ -19,6 +19,7 @@ type RunningEntry = {
 	cx: any,
 	refresh_timer: any?,
 	search_timer: any?,
+	mr_timer: any?,
 }
 
 local running: { [number]: RunningEntry } = {}
@@ -39,6 +40,7 @@ local function retire(pane_id: number)
 	entry.state.stopped = true
 	cancel_timer(entry.refresh_timer)
 	cancel_timer(entry.search_timer)
+	cancel_timer(entry.mr_timer)
 	entry.refresh_timer = nil
 	entry.search_timer = nil
 	running[pane_id] = nil
@@ -400,16 +402,23 @@ fetch_section = function(state: any, cx: any, section: string)
 
 	if section == "mr" then
 		begin_load(d.mr)
-		gitlab.get_mr(profile.host, project_ref, iid, function(data, err)
+		local entry = running[state.pane]
+		cancel_timer(entry.mr_timer)
+		entry.mr_timer = nil
+		local polls = 0
+		local function on_mr(data: any, err: string?)
 			if not is_current(state, profile.host, nil, req_id, "mr") then
 				return
 			end
 			d.mr.refreshing = false
+			local was_rebasing = d.mr.data ~= nil and d.mr.data.rebase_in_progress == true
 			state.auth_source = auth.cached_source(profile.host)
 			if err ~= nil or type(data) ~= "table" then
 				if d.mr.data == nil then
 					d.mr.status = "error"
 					d.mr.error = err or "Failed to load merge request."
+				elseif was_rebasing then
+					cx:toast("error", "Could not check rebase. Refresh to retry.", err)
 				end
 				cx:render()
 				return
@@ -424,9 +433,50 @@ fetch_section = function(state: any, cx: any, section: string)
 			if p ~= nil then
 				d.project_path = p
 			end
-			record_kv_recent(profile.host, "project", d.project_path, d.project_id)
+			if polls == 0 then
+				record_kv_recent(profile.host, "project", d.project_path, d.project_id)
+			end
+
+			-- A successful PUT only queues the rebase. Poll the MR, not the entire detail view.
+			if was_rebasing and data.rebase_in_progress == false then
+				polls = 0 -- GitLab may still need to recompute mergeability.
+				if type(data.merge_error) == "string" and data.merge_error ~= "" then
+					cx:toast("error", "Rebase failed", data.merge_error)
+				else
+					cx:toast("success", "Rebased !" .. tostring(iid))
+					for _, name in { "approvals", "discussions", "diff_version", "commits", "pipelines" } do
+						if d[name].status ~= "idle" then
+							fetch_section(state, cx, name)
+						end
+					end
+				end
+			end
+			local elig = state_mod.merge_eligibility(data)
+			if data.rebase_in_progress == true or elig.checking then
+				local max_polls = if data.rebase_in_progress == true then 15 else 3
+				if polls < max_polls then
+					entry.mr_timer = tern.timer(2000, function()
+						if not is_current(state, profile.host, nil, req_id, "mr") then
+							return
+						end
+						polls += 1
+						gitlab.get_mr(profile.host, project_ref, iid, on_mr)
+					end)
+				elseif data.rebase_in_progress == true then
+					cx:toast("info", "Rebase still in progress", "Refresh to check again.")
+				end
+			elseif elig.can_rebase then
+				d.can_skip_pipeline = false
+				gitlab.can_skip_pipeline(profile.host, project_ref, function(allowed)
+					if is_current(state, profile.host, nil, req_id, "mr") then
+						d.can_skip_pipeline = allowed
+						cx:render()
+					end
+				end)
+			end
 			cx:render()
-		end)
+		end
+		gitlab.get_mr(profile.host, project_ref, iid, on_mr)
 	elseif section == "approvals" then
 		begin_load(d.approvals)
 		gitlab.get_approvals(profile.host, project_ref, iid, function(data, err)
@@ -1176,6 +1226,21 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 		return state.page_mode == "mr_detail" and state.detail ~= nil and state.detail_req_id == expected_detail_req
 	end
 
+	local function apply_mr_update(data: any)
+		if not same_detail() then
+			return
+		end
+		local mr = state.detail.mr
+		local elig = state_mod.merge_eligibility(data)
+		-- PUT responses lack rebase progress; reopening or marking ready can also reveal a new blocker.
+		if type(data) ~= "table" or mr.data.rebase_in_progress == true or elig.can_rebase or elig.checking then
+			fetch_section(state, cx, "mr")
+		else
+			mr.status = "ok"
+			mr.data = data
+		end
+	end
+
 	local function same_pipe_detail(): boolean
 		return state.page_mode == "pipeline_detail"
 			and state.pipeline_detail ~= nil
@@ -1270,14 +1335,7 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 		gitlab.update_mr(host, m.project_id, m.iid, { title = m.title }, function(data, err)
 			local msg = if m.was_draft then "Marked Ready" else "Marked Draft"
 			finish(err == nil, msg, err, function()
-				if same_detail() then
-					if type(data) == "table" then
-						state.detail.mr.status = "ok"
-						state.detail.mr.data = data
-					else
-						fetch_section(state, cx, "mr")
-					end
-				end
+				apply_mr_update(data)
 			end, nil)
 		end)
 	elseif m.kind == "close_mr" or m.kind == "reopen_mr" then
@@ -1288,13 +1346,16 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 				if state.overlay ~= nil and state.overlay.kind == "confirm" then
 					state.overlay = nil
 				end
-				if same_detail() then
-					if type(data) == "table" then
-						state.detail.mr.status = "ok"
-						state.detail.mr.data = data
-					else
-						fetch_section(state, cx, "mr")
-					end
+				apply_mr_update(data)
+			end, nil)
+		end)
+	elseif m.kind == "rebase" then
+		local d = state.detail
+		gitlab.rebase_mr(host, m.project_id, m.iid, m.skip_ci, function(err)
+			finish(err == nil, nil, err, function()
+				if state.detail == d then
+					d.mr.data.rebase_in_progress = true
+					fetch_section(state, cx, "mr")
 				end
 			end, nil)
 		end)
@@ -1317,14 +1378,7 @@ local function execute_mutation(state: any, cx: any, m: { [string]: any })
 				if state.overlay ~= nil and state.overlay.kind == "merge" then
 					state.overlay = nil
 				end
-				if same_detail() then
-					if type(data) == "table" then
-						state.detail.mr.status = "ok"
-						state.detail.mr.data = data
-					else
-						fetch_section(state, cx, "mr")
-					end
-				end
+				apply_mr_update(data)
 			end, function()
 				if status == 409 and state.overlay ~= nil and state.overlay.kind == "merge" then
 					state.overlay.conflict_error = err or "MR head commit changed on server."

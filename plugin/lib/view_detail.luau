@@ -1304,15 +1304,43 @@ function M.render(state: any, cx: any): { main: any, dock: any }
 		active_tab_node = render_overview_tab(ui, state, d, mr, now_unix)
 	end
 
+	local main: { any } = {
+		nav,
+		ui.text({ ui.span("!" .. tostring(d.iid) .. " ", "mono muted"), ui.span(tostring(mr.title or "(untitled)"), "title") }),
+		ui.node("row", { key = "meta_row", gap = "xs", align = "center", wrap = true }, meta_row_children),
+		action_bar,
+	}
+	if mr.rebase_in_progress == true then
+		table.insert(main, ui.node("spinner", { key = "rebasing", style = "dots", label = "Rebase in progress…" }))
+	elseif merge_elig.can_rebase then
+		local reason = if type(mr.merge_error) == "string" and mr.merge_error ~= "" then mr.merge_error else merge_elig.reason
+		local actions: { any } = {
+			ui.node("badge", { key = "blocked", text = "Merge blocked", tone = "error" }),
+			ui.text({ ui.span(reason) }),
+			ui.button("Rebase", {
+				key = "rebase_btn",
+				size = "sm",
+				disabled = mut ~= nil,
+				actions = { click = "rebase" },
+			}),
+		}
+		if d.can_skip_pipeline then
+			table.insert(actions, ui.button("Rebase without pipeline", {
+				key = "skip_ci_btn",
+				size = "sm",
+				variant = "quiet",
+				disabled = mut ~= nil,
+				actions = { click = "rebase_without_pipeline" },
+			}))
+		end
+		table.insert(main, ui.node("row", {
+			key = "rebase", role = "glab.section-notice", gap = "sm", align = "center", wrap = true,
+		}, actions))
+	end
+	table.insert(main, detail_tabs)
+	table.insert(main, active_tab_node)
 	return {
-		main = ui.col({
-			nav,
-			ui.text({ ui.span("!" .. tostring(d.iid) .. " ", "mono muted"), ui.span(tostring(mr.title or "(untitled)"), "title") }),
-			ui.node("row", { key = "meta_row", gap = "xs", align = "center", wrap = true }, meta_row_children),
-			action_bar,
-			detail_tabs,
-			active_tab_node,
-		}),
+		main = ui.col(main),
 		dock = dock,
 	}
 end

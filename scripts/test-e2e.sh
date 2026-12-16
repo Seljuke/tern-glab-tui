@@ -318,6 +318,17 @@ ctl key "]" >/dev/null
 wait_expect "Cross-project API gateway update"
 pass "search, sort (updated->updated_at), state tabs, switcher, and missing x-total Prev/Next pagination verified"
 
+# Project requires a successful pipeline; a queued rebase can still fail.
+ctl dblclick "[data-id='main.mr_table'] .sf-tbl-row[data-key='502:201']" >/dev/null
+wait_selector "[data-id='main.rebase.rebase_btn']"
+ctl click "[data-id='main.rebase.rebase_btn']" >/dev/null
+wait_selector "[data-id='main.rebasing']"
+wait_expect "Rebase failed. Please rebase locally"
+ctl tree "[data-id='main.rebase.skip_ci_btn']" | jq -e '.count == 0' >/dev/null || fail "CI-required project offered skip_ci"
+ctl key Escape >/dev/null
+wait_expect "Cross-project API gateway update"
+pass "Rebase failure surfaced and required pipeline respected"
+
 # Switch back to alice/demo-repo
 ctl key g >/dev/null
 wait_selector "[data-id='layer.switcher']"
@@ -532,6 +543,20 @@ ctl key Escape >/dev/null
 wait_expect "Ready to merge feature"
 ctl dblclick "[data-id='main.mr_table'] .sf-tbl-row[data-key='501:102']" >/dev/null
 wait_expect "Dedicated MR for verifying PUT /merge payload"
+wait_selector "[data-id='main.rebase.skip_ci_btn']"
+take_shot "mr-rebase"
+ctl key m >/dev/null
+ctl tree "[data-id='layer.merge']" | jq -e '.count == 0' >/dev/null || fail "merge shortcut bypassed required rebase"
+mock_api POST /__reset_requests >/dev/null
+ctl click "[data-id='main.rebase.rebase_btn']" >/dev/null
+wait_selector "[data-id='main.rebasing']"
+wait_expect "mergeable"
+ctl tree "[data-id='main.rebase']" | jq -e '.count == 0' >/dev/null || fail "rebase controls remained on mergeable MR"
+mock_api GET /__requests | jq -e '
+	[.[] | select(.method == "PUT")] | length == 1 and
+	.[0].path == "/api/v4/projects/501/merge_requests/102/rebase" and .[0].body.skip_ci == false
+' >/dev/null || fail "normal rebase did not request CI exactly once"
+pass "Rebase blocked merge, queued once with CI, and refreshed MR detail"
 mock_api POST /__reset_requests >/dev/null
 ctl key m >/dev/null
 wait_selector "[data-id='layer.merge']"
@@ -539,7 +564,7 @@ ctl key a >/dev/null
 ctl key Enter >/dev/null
 sleep 0.5
 reqs=$(mock_api GET /__requests)
-echo "$reqs" | jq -e 'any(.[]; .method == "PUT" and .path == "/api/v4/projects/501/merge_requests/102/merge" and .body.sha == "2222102200002222102200002222102200002222" and .body.squash == true and .body.merge_when_pipeline_succeeds == true and (.body.auto_merge == null))' >/dev/null \
+echo "$reqs" | jq -e 'any(.[]; .method == "PUT" and .path == "/api/v4/projects/501/merge_requests/102/merge" and .body.sha == "0000000000000000000000000000000000000066" and .body.squash == true and .body.merge_when_pipeline_succeeds == true and (.body.auto_merge == null))' >/dev/null \
 	|| fail "merge payload on !102 wrong: $reqs"
 pass "Merge !102 sent reviewed_sha + merge_when_pipeline_succeeds on GitLab 17.8.7-ee"
 
@@ -548,6 +573,16 @@ ctl key Escape >/dev/null
 wait_expect "Stale SHA merge conflict check"
 ctl dblclick "[data-id='main.mr_table'] .sf-tbl-row[data-key='501:103']" >/dev/null
 wait_expect "Dedicated MR returning HTTP 409"
+wait_selector "[data-id='main.rebase.skip_ci_btn']"
+mock_api POST /__reset_requests >/dev/null
+ctl click "[data-id='main.rebase.skip_ci_btn']" >/dev/null
+wait_selector "[data-id='main.rebasing']"
+wait_expect "mergeable"
+mock_api GET /__requests | jq -e '
+	[.[] | select(.method == "PUT")] | length == 1 and
+	.[0].path == "/api/v4/projects/501/merge_requests/103/rebase" and .[0].body.skip_ci == true
+' >/dev/null || fail "rebase without pipeline did not set skip_ci exactly once"
+pass "Rebase without pipeline requested skip_ci and refreshed merge status"
 mock_api POST /__reset_requests >/dev/null
 ctl key m >/dev/null
 wait_selector "[data-id='layer.merge']"
