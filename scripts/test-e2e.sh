@@ -414,6 +414,8 @@ wait_expect "src/app.lua"
 wait_expect "src/new.lua"
 wait_expect "assets/logo.bin"
 wait_selector "[data-id='main.tab_changes.changes_split']"
+ctl tree "[data-id='main.detail_tabs'] .sf-tab.on" | jq -e '[.nodes[].text] == ["Changes 5"]' >/dev/null \
+	|| fail "expected a single active Changes tab labeled 'Changes 5'"
 ctl key v >/dev/null
 ctl key v >/dev/null
 ctl key w >/dev/null

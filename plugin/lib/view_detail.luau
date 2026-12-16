@@ -1050,6 +1050,11 @@ local function render_pipelines_tab(ui: any, state: any, d: any, now_unix: numbe
 	return ui.node("col", { key = "tab_pipelines", gap = "sm" }, children)
 end
 
+-- Tern 0.9.58 renders rich tab labels twice: once as plain text and once as spans.
+local function tab_label(name: string, count: number?): string
+	return if count == nil then name else name .. " " .. tostring(count)
+end
+
 function M.render(state: any, cx: any): { main: any, dock: any }
 	local ui = tern.ui
 	local d = state.detail
@@ -1256,40 +1261,25 @@ function M.render(state: any, cx: any): { main: any, dock: any }
 	-- Detail tabs strip with counts
 	local discs = if d.discussions.status == "ok" and d.discussions.data ~= nil then d.discussions.data.items else {}
 	local unres = state_mod.count_unresolved(discs)
-	local overview_lbl: any = if unres > 0
-		then { ui.span("Overview "), ui.span(tostring(unres), "warning") }
-		else "Overview"
-
 	local changes_count = if d.diff_version.status == "ok" and d.diff_version.data ~= nil
 		then #(d.diff_version.data.files or {})
 		else tonumber(mr.changes_count)
-	local changes_lbl: any = if changes_count ~= nil
-		then { ui.span("Changes "), ui.span(tostring(changes_count), "muted") }
-		else "Changes"
-
 	local commits_count = if d.commits.status == "ok" and d.commits.data ~= nil
 		then #(d.commits.data.items or {})
 		else nil
-	local commits_lbl: any = if commits_count ~= nil
-		then { ui.span("Commits "), ui.span(tostring(commits_count), "muted") }
-		else "Commits"
-
 	local pipes_count = if d.pipelines.status == "ok" and d.pipelines.data ~= nil
 		then #(d.pipelines.data.items or {})
 		else nil
-	local pipes_lbl: any = if pipes_count ~= nil
-		then { ui.span("Pipelines "), ui.span(tostring(pipes_count), "muted") }
-		else "Pipelines"
 
 	local detail_tabs = ui.node("tabs", {
 		key = "detail_tabs",
 		variant = "underline",
 		active = d.tab,
 		items = {
-			{ id = "overview", label = overview_lbl },
-			{ id = "changes", label = changes_lbl },
-			{ id = "commits", label = commits_lbl },
-			{ id = "pipelines", label = pipes_lbl },
+			{ id = "overview", label = tab_label("Overview", if unres > 0 then unres else nil) },
+			{ id = "changes", label = tab_label("Changes", changes_count) },
+			{ id = "commits", label = tab_label("Commits", commits_count) },
+			{ id = "pipelines", label = tab_label("Pipelines", pipes_count) },
 		},
 	})
 

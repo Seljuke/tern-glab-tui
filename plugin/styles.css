@@ -1,5 +1,10 @@
 /* Scoped styles for tern-glab-tui (GitLab native pane). */
 
+/* Keep sticky Markdown table cells below the modal and its backdrop. */
+[data-surface='plugin.tern-glab-tui.gitlab'].sf-main.sf-covered {
+	isolation: isolate;
+}
+
 [data-surface='plugin.tern-glab-tui.gitlab'] [data-role='glab.changes-split'] {
 	min-height: calc(18 * var(--sf-lh));
 }

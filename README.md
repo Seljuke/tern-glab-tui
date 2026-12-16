@@ -63,7 +63,7 @@ tern plugin list
 You should see:
 
 ```text
-tern-glab-tui 0.3.0 GitLab — 1 blocks, 0 lenses, window  ready
+tern-glab-tui 0.3.1 GitLab — 1 blocks, 0 lenses, window  ready
 ```
 
 ### Remote Tern sessions
