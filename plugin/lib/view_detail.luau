@@ -3,6 +3,7 @@
 
 local diff = require("./diff")
 local state_mod = require("./state")
+local view_list = require("./view_list")
 local url = require("./url")
 
 local M = {}
@@ -576,7 +577,19 @@ local function render_changes_tab(ui: any, state: any, d: any, cx: any, now_unix
 	local total_del = 0
 	local file_stats = table.create(#files)
 	for i, f in files do
-		local a, del_c = diff.parse_stats(f.diff)
+		local dtext = f.diff
+		local n = if type(dtext) == "string" then #dtext else 0
+		local a: number
+		local del_c: number
+		if f.stat_n ~= n or type(f.stat_add) ~= "number" or type(f.stat_del) ~= "number" then
+			a, del_c = diff.parse_stats(dtext)
+			f.stat_add = a
+			f.stat_del = del_c
+			f.stat_n = n
+		else
+			a = f.stat_add
+			del_c = f.stat_del
+		end
 		total_add += a
 		total_del += del_c
 		file_stats[i] = { add = a, del = del_c }
@@ -1132,7 +1145,9 @@ function M.render(state: any, cx: any): { main: any, dock: any }
 			ui.span("y", "key"),
 			ui.span(" copy · ", "muted"),
 			ui.span("r", "key"),
-			ui.span(" refresh", "muted"),
+			ui.span(" refresh · ", "muted"),
+			ui.span("t", "key"),
+			ui.span(" review with agent", "muted"),
 		}),
 	})
 
@@ -1214,6 +1229,18 @@ function M.render(state: any, cx: any): { main: any, dock: any }
 	local mut = state.mutating
 
 	local action_bar = ui.node("row", { key = "actions", gap = "xs", align = "center", wrap = true }, {
+		ui.button("Open in agent", {
+			key = "agent_open_btn",
+			icon = "sparkle",
+			keys = { "t" },
+			actions = { click = "agent_open" },
+		}),
+		ui.button("Review with agent", {
+			key = "agent_review_btn",
+			icon = "sparkle",
+			keys = { "shift", "t" },
+			actions = { click = "agent_review" },
+		}),
 		ui.button("Merge", {
 			key = "merge_btn",
 			variant = "primary",
@@ -1300,6 +1327,7 @@ function M.render(state: any, cx: any): { main: any, dock: any }
 		ui.node("row", { key = "meta_row", gap = "xs", align = "center", wrap = true }, meta_row_children),
 		action_bar,
 	}
+	view_list.checkout_controls(state, main, 2)
 	if mr.rebase_in_progress == true then
 		table.insert(main, ui.node("spinner", { key = "rebasing", style = "dots", label = "Rebase in progress…" }))
 	elseif merge_elig.can_rebase then

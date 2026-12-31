@@ -1,6 +1,7 @@
 --!strict
 -- Native TSP views for GitLab Issues (list and detail).
 
+local issue_marks = require("./issue_marks")
 local state_mod = require("./state")
 local url = require("./url")
 local view_detail = require("./view_detail")
@@ -27,13 +28,188 @@ local function format_labels_text(labels: any): string
 	return table.concat(out, ", ")
 end
 
+local function format_assignees_text(assignees: any): string
+	if type(assignees) ~= "table" then
+		return "—"
+	end
+	local out: { string } = {}
+	for i = 1, #assignees do
+		local u = assignees[i]
+		if type(u) == "table" then
+			local name: string? = nil
+			if type(u.username) == "string" and u.username ~= "" then
+				name = u.username
+			elseif type(u.name) == "string" and u.name ~= "" then
+				name = u.name
+			end
+			if name ~= nil then
+				table.insert(out, "@" .. name)
+			end
+		end
+	end
+	if #out == 0 then
+		return "—"
+	end
+	return table.concat(out, ", ")
+end
+
+local function search_active(state: any): boolean
+	local iss = state.issues
+	if iss == nil then
+		return false
+	end
+	if type(iss.search_submitted) == "string" and iss.search_submitted ~= "" then
+		return true
+	end
+	if type(iss.search) == "table" and type(iss.search.text) == "string" and iss.search.text ~= "" then
+		return true
+	end
+	return false
+end
+
+-- Plain-text form of the marks footer (tests + pinned copy).
+function M.issues_footer_text(state: any): string
+	local iss = state.issues
+	local n = if iss.marks ~= nil then issue_marks.count(iss.marks) else 0
+	if n == 0 then
+		if search_active(state) then
+			return "Tab section · j/k move · Enter open · n new · / search · 1-3 state · g switch repo · [/] page · r refresh · Space mark · a page · Esc clear search"
+		end
+		return "Tab section · j/k move · Enter open · n new · / search · 1-3 state · g switch repo · [/] page · r refresh · Space mark · a page · t work with agent"
+	end
+	local snaps = issue_marks.list(iss.marks)
+	local shown: { string } = {}
+	for i = 1, math.min(2, #snaps) do
+		table.insert(shown, "#" .. tostring(snaps[i].iid))
+	end
+	local extra = if n > 2 then string.format(" +%d", n - 2) else ""
+	local ids = table.concat(shown, " ") .. extra
+	local last = if search_active(state)
+		then "Esc clear search"
+		elseif n == 1 then "T work with agent · Esc clear marks"
+		else "T swarm · Esc clear marks"
+	return string.format("%d selected: %s · Space mark · a page · %s", n, ids, last)
+end
+
+function M.issues_footer_spans(state: any): { any }
+	local ui = tern.ui
+	local iss = state.issues
+	local n = if iss.marks ~= nil then issue_marks.count(iss.marks) else 0
+	local esc_search = search_active(state)
+	if n == 0 then
+		local spans: { any } = {
+			ui.span("Tab", "key"),
+			ui.span(" section · ", "muted"),
+			ui.span("j/k", "key"),
+			ui.span(" move · ", "muted"),
+			ui.span("Enter", "key"),
+			ui.span(" open · ", "muted"),
+			ui.span("n", "key"),
+			ui.span(" new · ", "muted"),
+			ui.span("/", "key"),
+			ui.span(" search · ", "muted"),
+			ui.span("1-3", "key"),
+			ui.span(" state · ", "muted"),
+			ui.span("g", "key"),
+			ui.span(" switch repo · ", "muted"),
+			ui.span("[/]", "key"),
+			ui.span(" page · ", "muted"),
+			ui.span("r", "key"),
+			ui.span(" refresh · ", "muted"),
+			ui.span("Space", "key"),
+			ui.span(" mark · ", "muted"),
+			ui.span("a", "key"),
+			ui.span(" page · ", "muted"),
+		}
+		if esc_search then
+			table.insert(spans, ui.span("Esc", "key"))
+			table.insert(spans, ui.span(" clear search", "muted"))
+		else
+			table.insert(spans, ui.span("t", "key"))
+			table.insert(spans, ui.span(" work with agent", "muted"))
+		end
+		return spans
+	end
+	local snaps = issue_marks.list(iss.marks)
+	local shown: { string } = {}
+	for i = 1, math.min(2, #snaps) do
+		table.insert(shown, "#" .. tostring(snaps[i].iid))
+	end
+	local extra = if n > 2 then string.format(" +%d", n - 2) else ""
+	local ids = table.concat(shown, " ") .. extra
+	local spans2: { any } = {
+		ui.span(string.format("%d selected: %s · ", n, ids), "muted"),
+		ui.span("Space", "key"),
+		ui.span(" mark · ", "muted"),
+		ui.span("a", "key"),
+		ui.span(" page · ", "muted"),
+	}
+	if esc_search then
+		table.insert(spans2, ui.span("Esc", "key"))
+		table.insert(spans2, ui.span(" clear search", "muted"))
+	elseif n == 1 then
+		table.insert(spans2, ui.span("T", "key"))
+		table.insert(spans2, ui.span(" work with agent · ", "muted"))
+		table.insert(spans2, ui.span("Esc", "key"))
+		table.insert(spans2, ui.span(" clear marks", "muted"))
+	else
+		table.insert(spans2, ui.span("T", "key"))
+		table.insert(spans2, ui.span(" swarm · ", "muted"))
+		table.insert(spans2, ui.span("Esc", "key"))
+		table.insert(spans2, ui.span(" clear marks", "muted"))
+	end
+	return spans2
+end
+
 function M.render_list(state: any, _cx: any): { main: any, dock: any }
 	local ui = tern.ui
 	local iss = state.issues
 	local now_unix = os.time()
 	local chrome = view_list.render_chrome(state, { title = "GitLab", busy = iss.loading })
 
-	local toolbar = ui.node("row", { key = "issue_toolbar", gap = "sm", align = "center", wrap = true }, {
+	local selected_labels = if type(iss.labels_filter) == "table" then iss.labels_filter else {}
+	local excluded_labels = if type(iss.labels_excluded) == "table" then iss.labels_excluded else {}
+	local label_count = #selected_labels + #excluded_labels
+	local mark_n = if iss.marks ~= nil then issue_marks.count(iss.marks) else 0
+	local trail: { any } = {}
+	view_list.checkout_controls(state, trail)
+	if mark_n >= 2 then
+		table.insert(
+			trail,
+			ui.button(string.format("Swarm %d issues", mark_n), {
+				key = "swarm_issues_btn",
+				variant = "primary",
+				icon = "sparkle",
+				keys = { "T" },
+				actions = { click = "swarm_marked" },
+			})
+		)
+		table.insert(
+			trail,
+			ui.button("", {
+				key = "new_issue_btn",
+				variant = "default",
+				icon = "plus",
+				title = "New Issue",
+				keys = { "n" },
+				disabled = if state.context.kind ~= "project" then "Select a project to create an issue" else false,
+				actions = { click = "open_create_issue" },
+			})
+		)
+	else
+		table.insert(
+			trail,
+			ui.button("New Issue", {
+				key = "new_issue_btn",
+				variant = "primary",
+				icon = "plus",
+				keys = { "n" },
+				disabled = if state.context.kind ~= "project" then "Select a project to create an issue" else false,
+				actions = { click = "open_create_issue" },
+			})
+		)
+	end
+	local toolbar_kids: { any } = {
 		ui.node("tabs", {
 			key = "issue_state_tabs",
 			variant = "segmented",
@@ -65,15 +241,18 @@ function M.render_list(state: any, _cx: any): { main: any, dock: any }
 			placeholder = "Search issues (/)…",
 			grow = 1,
 		}),
-		ui.button("New Issue", {
-			key = "new_issue_btn",
-			variant = "primary",
-			icon = "plus",
-			keys = { "n" },
-			disabled = if state.context.kind ~= "project" then "Select a project to create an issue" else false,
-			actions = { click = "open_create_issue" },
+		ui.button(if label_count > 0 then string.format("Labels (%d)", label_count) else "Labels", {
+			key = "issue_labels_btn",
+			variant = "default",
+			keys = { "l" },
+			title = "Filter by labels",
+			actions = { click = "open_issue_labels" },
 		}),
-	})
+	}
+	for _, b in ipairs(trail) do
+		table.insert(toolbar_kids, b)
+	end
+	local toolbar = ui.node("row", { key = "issue_toolbar", gap = "sm", align = "center", wrap = true }, toolbar_kids)
 
 	local main_children: { any } = { chrome[1], chrome[2], toolbar }
 
@@ -139,15 +318,17 @@ function M.render_list(state: any, _cx: any): { main: any, dock: any }
 	else
 		local show_project = state.context.kind ~= "project"
 		local cols: { any } = {
+			{ id = "mark", head = "", priority = 11 },
 			{ id = "iid", head = "Issue", align = "end", mono = true, priority = 8 },
 			{ id = "title", head = "Title", grow = 1, truncate = "end", priority = 10, sortable = true },
 		}
 		if show_project then
-			table.insert(cols, { id = "project", head = "Project", truncate = "middle", priority = 5 })
+			table.insert(cols, { id = "project", head = "Project", truncate = "middle", priority = 5, sortable = true })
 		end
 		table.insert(cols, { id = "author", head = "Author", priority = 6 })
+		table.insert(cols, { id = "assignee", head = "Assignee", truncate = "end", priority = 6 })
 		table.insert(cols, { id = "labels", head = "Labels", truncate = "end", priority = 4 })
-		table.insert(cols, { id = "status", head = "Status", priority = 7 })
+		table.insert(cols, { id = "status", head = "Status", priority = 7, sortable = true })
 		table.insert(cols, { id = "notes", head = "Notes", align = "end", mono = true, priority = 3 })
 		table.insert(
 			cols,
@@ -162,10 +343,27 @@ function M.render_list(state: any, _cx: any): { main: any, dock: any }
 			local status_cell = if it.state == "closed"
 				then { text = "Closed", dot = "error" }
 				else { text = "Open", dot = "success" }
+			local row_key = state_mod.issue_key(it)
+			local host = if type(state.host) == "string" then state.host else ""
+			local pid = if type(it.project_id) == "number" then it.project_id else (state.context and state.context.project_id)
+			local marked = type(pid) == "number"
+				and iss.marks ~= nil
+				and issue_marks.has(iss.marks, host, pid, it.iid)
+			local mark_label = if marked then "■" else "□"
+			local mark_title = if marked then "Marked" else "Mark"
 			local cells: { [string]: any } = {
+				mark = {
+					button = {
+						text = mark_label,
+						act = "toggle_mark",
+						variant = "quiet",
+						title = mark_title,
+					},
+				},
 				iid = "#" .. tostring(it.iid or ""),
 				title = tostring(it.title or "(untitled)"),
 				author = author_name,
+				assignee = format_assignees_text(it.assignees),
 				labels = format_labels_text(it.labels),
 				status = status_cell,
 				notes = tostring(it.user_notes_count or 0),
@@ -174,9 +372,18 @@ function M.render_list(state: any, _cx: any): { main: any, dock: any }
 			if show_project then
 				cells.project = url.extract_project_path(it) or ("#" .. tostring(it.project_id or ""))
 			end
+			local menu = { "Open Issue", "Open in agent", "Work with agent", "Copy URL", "Open in Browser" }
+			if marked then
+				table.insert(menu, 2, "Unmark")
+			else
+				table.insert(menu, 2, "Mark")
+			end
+			if mark_n >= 2 then
+				table.insert(menu, 3, string.format("Swarm %d marked issues", mark_n))
+			end
 			rows[i] = {
-				id = state_mod.issue_key(it),
-				menu = { "Open Issue", "Copy URL", "Open in Browser" },
+				id = row_key,
+				menu = menu,
 				cells = cells,
 			}
 		end
@@ -235,26 +442,7 @@ function M.render_list(state: any, _cx: any): { main: any, dock: any }
 	end
 
 	local dock = ui.col({
-		ui.text({
-			ui.span("Tab", "key"),
-			ui.span(" section · ", "muted"),
-			ui.span("j/k", "key"),
-			ui.span(" move · ", "muted"),
-			ui.span("Enter", "key"),
-			ui.span(" open · ", "muted"),
-			ui.span("n", "key"),
-			ui.span(" new · ", "muted"),
-			ui.span("/", "key"),
-			ui.span(" search · ", "muted"),
-			ui.span("1-3", "key"),
-			ui.span(" state · ", "muted"),
-			ui.span("g", "key"),
-			ui.span(" switch repo · ", "muted"),
-			ui.span("[/]", "key"),
-			ui.span(" page · ", "muted"),
-			ui.span("r", "key"),
-			ui.span(" refresh", "muted"),
-		}),
+		ui.text(M.issues_footer_spans(state)),
 	})
 
 	return {
@@ -335,7 +523,9 @@ function M.render_detail(state: any, _cx: any): { main: any, dock: any }
 			ui.span("⇧B", "key"),
 			ui.span(" browser · ", "muted"),
 			ui.span("r", "key"),
-			ui.span(" refresh", "muted"),
+			ui.span(" refresh · ", "muted"),
+			ui.span("t", "key"),
+			ui.span(" work with agent", "muted"),
 		}),
 	})
 
@@ -396,6 +586,18 @@ function M.render_detail(state: any, _cx: any): { main: any, dock: any }
 
 	local mut = state.mutating
 	local action_bar = ui.node("row", { key = "issue_actions", gap = "xs", align = "center", wrap = true }, {
+		ui.button("Open in agent", {
+			key = "agent_open_btn",
+			icon = "sparkle",
+			keys = { "t" },
+			actions = { click = "agent_open" },
+		}),
+		ui.button("Work with agent", {
+			key = "agent_work_btn",
+			icon = "sparkle",
+			keys = { "shift", "t" },
+			actions = { click = "agent_work" },
+		}),
 		ui.button("Comment", {
 			key = "comment_btn",
 			icon = "message",
@@ -481,6 +683,7 @@ function M.render_detail(state: any, _cx: any): { main: any, dock: any }
 		desc_card,
 		disc_bar,
 	}
+	view_list.checkout_controls(state, children, 2)
 
 	if idet.discussions.status == "loading" then
 		table.insert(children, ui.node("spinner", { key = "disc_spin", style = "dots", label = "Loading discussions…" }))

@@ -34,3 +34,24 @@
 	background: var(--card);
 	border-radius: 6px;
 }
+
+/* Loading constellation: ANSI canvas under the loading surface. */
+[data-surface='plugin.tern-glab-tui.loading'] [data-role='sky'] {
+	/* monospace sky; no CSS motion — host timer paints frames */
+	white-space: pre;
+	overflow: hidden;
+	width: 100%;
+	box-sizing: border-box;
+}
+
+/* Issue mark column: quiet hollow/filled; Marked uses accent */
+[data-surface='plugin.tern-glab-tui.gitlab'] button[title='Mark'],
+[data-surface='plugin.tern-glab-tui.gitlab'] button[title='Marked'] {
+	min-width: 1.25em;
+	padding-inline: 0.15em;
+	font-weight: 600;
+	color: var(--t3);
+}
+[data-surface='plugin.tern-glab-tui.gitlab'] button[title='Marked'] {
+	color: var(--accent);
+}

@@ -1,0 +1,9 @@
+{
+  "name": "tern-glab-swarm",
+  "version": "0.3.1",
+  "description": "Standalone Swarm mode (/swarm) for omp chats",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}

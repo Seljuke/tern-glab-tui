@@ -13,3 +13,9 @@ id = "gitlab"
 title = "GitLab"
 icon = "merge"
 palette = true
+
+[[blocks]]
+id = "loading"
+title = "Preparing agent"
+icon = "sparkle"
+palette = false

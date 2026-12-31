@@ -1,0 +1,5 @@
+schema = 1
+id = "goal-viewer-check"
+name = "GoalViewerCheck"
+version = "0.0.1"
+host = "plugin/host.luau"

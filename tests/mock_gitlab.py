@@ -9,13 +9,59 @@ and NEVER stores or returns raw Authorization headers in /__requests.
 from __future__ import annotations
 
 import argparse
+import os
 import copy
 import json
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
+
+VALID_ISSUE_ORDER_BY = frozenset({
+    "created_at",
+    "updated_at",
+    "priority",
+    "due_date",
+    "relative_position",
+    "label_priority",
+    "milestone",
+    "milestone_due",
+    "popularity",
+    "weight",
+    "title",
+    "iid",
+})
+
+
+def _query_values(query: dict, *keys: str) -> list[str]:
+    out: list[str] = []
+    for key in keys:
+        raw = query.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, list):
+            out.extend(str(part) for part in raw)
+        else:
+            out.append(str(raw))
+    return [s.strip() for s in out if s.strip()]
+
+
+def _query_label_values(query: dict, *keys: str) -> list[str]:
+    out: list[str] = []
+    for part in _query_values(query, *keys):
+        out.extend(s.strip() for s in part.split(",") if s.strip())
+    return out
+
+
+def _query_scalar(query: dict, key: str) -> str:
+    raw = query.get(key)
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        return str(raw[0]) if raw else ""
+    return str(raw)
 
 
 class MockState:
@@ -34,6 +80,15 @@ class MockState:
         self.next_disc_id = 100
         self.next_pipeline_id = 8502
         self.next_issue_iid = 11
+        self.issue_paginate_enabled: bool = False
+        self.issue_pagination_keys: list[tuple[int, int]] = []
+        self.swarm_workflow: str | None = None
+        self.swarm_original_mr: dict | None = None
+        self.swarm_issues: dict[tuple[int, int], dict] = {}
+        self.swarm_issue_labels: dict[int, list[str]] = {}
+        self.swarm_board_case: str | None = None
+        self.swarm_issue_reads = 0
+        self.swarm_recheck_release = threading.Event()
         self._init_fixtures()
     def _init_fixtures(self) -> None:
         self.user = {
@@ -42,8 +97,10 @@ class MockState:
             "name": "Alice Dev",
         }
         self.projects = [
-            {"id": 501, "path_with_namespace": "alice/demo-repo", "name": "demo-repo"},
-            {"id": 502, "path_with_namespace": "other/platform-api", "name": "platform-api"},
+            {"id": 501, "path_with_namespace": "alice/demo-repo", "name": "demo-repo", "default_branch": "main",
+             "web_url": "https://gitlab.mock.local/alice/demo-repo"},
+            {"id": 502, "path_with_namespace": "other/platform-api", "name": "platform-api", "default_branch": "main",
+             "web_url": "https://gitlab.mock.local/other/platform-api"},
         ]
         self.groups = [
             {"id": 10, "full_path": "alice", "name": "alice"},
@@ -54,6 +111,8 @@ class MockState:
                 "id": 10101,
                 "iid": 101,
                 "project_id": 501,
+                "target_project_id": 501,
+                "source_project_id": 501,
                 "title": "Add streaming trace support",
                 "description": (
                     "Introduces rolling 512 KiB tail for CI traces.\n\n"
@@ -555,7 +614,130 @@ class MockState:
                 "created_at": "2026-12-08T09:00:00Z",
                 "updated_at": "2026-12-10T11:00:00Z",
             },
+            # Closed fixture for Status sort: older than every open fixture so
+            # default updated_at desc keeps it last, and invisible to the
+            # default state=opened list.
+            (502, 77): {
+                "id": 50277,
+                "iid": 77,
+                "project_id": 502,
+                "title": "Closed platform API cleanup",
+                "description": "Closed cross-project issue in other/platform-api.",
+                "state": "closed",
+                "labels": ["api"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [{"id": 43, "username": "bruno", "name": "Bruno"}],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/other/platform-api/-/issues/77",
+                "references": {"full": "other/platform-api#77"},
+                "created_at": "2026-12-01T09:00:00Z",
+                "updated_at": "2026-12-01T09:00:00Z",
+            },
+            # Hostile title: quotes, command substitution and a newline. The
+            # agent prompt must be built only from validated fields, so none
+            # of this text may reach the prompt or be executed.
+            (501, 99): {
+                "id": 50199,
+                "iid": 99,
+                "project_id": 501,
+                "title": 'Hostile "title" $(touch "$SANDBOX/pwned")\nsecond line',
+                "description": "Hostile title fixture for agent prompt injection checks.",
+                "state": "opened",
+                "labels": ["hostile"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/issues/99",
+                "references": {"full": "alice/demo-repo#99"},
+                "created_at": "2026-12-10T16:00:00Z",
+                "updated_at": "2026-12-10T16:00:00Z",
+            },
+            # Multi-issue Swarm fixtures (Task 5). Titles must never appear in
+            # agent prompt, flags, swarm state JSON, or omp log.
+            (501, 156): {
+                "id": 501156,
+                "iid": 156,
+                "project_id": 501,
+                "title": "PLANTED_TITLE_MULTI_SECRET_alpha",
+                "description": "Multi-issue swarm fixture A.",
+                "state": "opened",
+                "labels": ["swarm-multi"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [copy.deepcopy(self.user)],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/issues/156",
+                "references": {"full": "alice/demo-repo#156"},
+                "created_at": "2026-12-11T10:00:00Z",
+                "updated_at": "2026-12-11T10:00:00Z",
+            },
+            (501, 158): {
+                "id": 501158,
+                "iid": 158,
+                "project_id": 501,
+                "title": "PLANTED_TITLE_MULTI_SECRET_beta",
+                "description": "Multi-issue swarm fixture B.",
+                "state": "opened",
+                "labels": ["swarm-multi"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [copy.deepcopy(self.user)],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/issues/158",
+                "references": {"full": "alice/demo-repo#158"},
+                "created_at": "2026-12-11T10:01:00Z",
+                "updated_at": "2026-12-11T10:01:00Z",
+            },
+            (501, 160): {
+                "id": 501160,
+                "iid": 160,
+                "project_id": 501,
+                "title": "PLANTED_TITLE_MULTI_SECRET_gamma",
+                "description": "Multi-issue swarm fixture C.",
+                "state": "opened",
+                "labels": ["swarm-multi"],
+                "author": copy.deepcopy(self.user),
+                "assignees": [copy.deepcopy(self.user)],
+                "milestone": None,
+                "user_notes_count": 0,
+                "web_url": "https://gitlab.mock.local/alice/demo-repo/-/issues/160",
+                "references": {"full": "alice/demo-repo#160"},
+                "created_at": "2026-12-11T10:02:00Z",
+                "updated_at": "2026-12-11T10:02:00Z",
+            },
         }
+
+
+        # Optional bulk open issues for multi-mark / paging e2e (MOCK_MANY_ISSUES=1).
+        if os.environ.get("MOCK_MANY_ISSUES") == "1":
+            # Top up project 501 to 30 open issues total (keep planted multi fixtures).
+            existing = {iid for (pid, iid) in self.issues if pid == 501}
+            iid = 200
+            while len(existing) < 30:
+                if iid not in existing:
+                    self.issues[(501, iid)] = {
+                        "id": 501000 + iid,
+                        "iid": iid,
+                        "project_id": 501,
+                        "title": f"Bulk open issue #{iid} for multi-mark paging",
+                        "description": f"MOCK_MANY_ISSUES fixture {iid}.",
+                        "state": "opened",
+                        "labels": ["bulk"],
+                        "author": copy.deepcopy(self.user),
+                        "assignees": [],
+                        "milestone": None,
+                        "user_notes_count": 0,
+                        "web_url": f"https://gitlab.mock.local/alice/demo-repo/-/issues/{iid}",
+                        "references": {"full": f"alice/demo-repo#{iid}"},
+                        "created_at": "2026-12-12T10:00:00Z",
+                        "updated_at": f"2026-12-12T{10 + (iid % 10):02d}:00:00Z",
+                    }
+                    existing.add(iid)
+                iid += 1
+                if iid > 500:
+                    break
 
         self.issue_discussions: dict[tuple[int, int], list[dict]] = {
             (501, 11): [
@@ -594,6 +776,286 @@ class MockState:
             ],
             (502, 21): [],
         }
+
+        # --- Swarm-workflow fixtures (Task 2) ---
+        # closed_by: (pid, issue iid) -> MRs closing that issue (empty = none).
+        self.closed_by: dict[tuple[int, int], list[dict]] = {
+            # Issue 11 closed by merged MR 101 (target main); other project MRs only.
+            (501, 11): [
+                {
+                    "id": 10101,
+                    "iid": 101,
+                    "project_id": 501,
+                    "title": "Add streaming trace support",
+                    "state": "merged",
+                    "source_branch": "feat/streaming-trace",
+                    "target_branch": "main",
+                    "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                    "labels": [],
+                    "created_at": "2026-12-08T09:00:00Z",
+                    "updated_at": "2026-12-10T11:00:00Z",
+                },
+            ],
+            (501, 156): [],
+            (501, 158): [
+                {
+                    "id": 10102,
+                    "iid": 102,
+                    "project_id": 501,
+                    "target_project_id": 501,
+                    "title": "Ready to merge feature",
+                    "state": "closed",
+                    "source_branch": "feat/merge-target",
+                    "target_branch": "main",
+                    "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                    "labels": [],
+                    "created_at": "2026-12-08T10:00:00Z",
+                    "updated_at": "2026-12-10T14:00:00Z",
+                },
+            ],
+        }
+        # related_merge_requests: (pid, issue iid) -> MRs related to that issue.
+        self.related_merge_requests: dict[tuple[int, int], list[dict]] = {
+            (501, 11): [
+                {
+                    "id": 10101,
+                    "iid": 101,
+                    "project_id": 501,
+                    "title": "Add streaming trace support",
+                    "state": "merged",
+                    "source_branch": "feat/streaming-trace",
+                    "target_branch": "main",
+                    "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                    "labels": [],
+                    "created_at": "2026-12-08T09:00:00Z",
+                    "updated_at": "2026-12-10T11:00:00Z",
+                },
+            ],
+            (501, 158): [],
+        }
+        # GraphQL relatedBranches: (pid, iid) -> (nodes, next_page) pages.
+        # first=1 yields one page with hasNextPage=true, second page yields rest.
+        self.related_branches_pages: dict[tuple[int, int], list[list[dict]]] = {
+            (501, 11): [
+                [
+                    {
+                        "name": "feat/streaming-trace",
+                        "comparePath": "alice/demo-repo/-/compare/feat%2Fstreaming-trace...main",
+                    },
+                ],
+                [
+                    {
+                        "name": "fix/streaming-followup",
+                        "comparePath": "alice/demo-repo/-/compare/fix%2Fstreaming-followup...main",
+                    },
+                ],
+            ],
+        }
+        # GraphQL fullPath override for mismatch tests (set via control endpoint).
+        self.graphql_fullpath_override: str | None = None
+        # GraphQL workItemUpdate error injection (set via control endpoint).
+        self.graphql_workitem_error: str | None = None
+        # workItemUpdate failures should never be retried; count POSTs.
+        self.graphql_workitem_update_attempts = 0
+        # When true, the features.development.relatedBranches path returns no
+        # connection (capability gap) while the legacy widgets path still works.
+        self.features_unsupported = False
+        # Capability-error modes for the features document:
+        #   "undefinedField" -> top-level GraphQL error with
+        #     extensions.code == "undefinedField" naming `features`
+        #     (legacy fallback eligible);
+        #   "auth" -> top-level auth error (fallback must NOT fire).
+        self.features_error_mode: str | None = None
+        # Paginated REST fixtures: closed_by for (501, 11) spans two pages;
+        # related_merge_requests for (501, 156) spans two pages of closed, unmerged MRs.
+        self.closed_by_paged: dict[tuple[int, int], list[list[dict]]] = {
+            (501, 11): [
+                [
+                    {
+                        "id": 10101,
+                        "iid": 101,
+                        "project_id": 501,
+                        "title": "Add streaming trace support",
+                        "state": "merged",
+                        "source_branch": "feat/streaming-trace",
+                        "target_branch": "main",
+                        "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                        "labels": [],
+                        "created_at": "2026-12-08T09:00:00Z",
+                        "updated_at": "2026-12-10T11:00:00Z",
+                    },
+                ],
+                [
+                    {
+                        "id": 10103,
+                        "iid": 103,
+                        "project_id": 501,
+                        "title": "Stale SHA merge conflict check",
+                        "state": "merged",
+                        "source_branch": "feat/sha-conflict",
+                        "target_branch": "main",
+                        "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                        "labels": [],
+                        "created_at": "2026-12-07T10:00:00Z",
+                        "updated_at": "2026-12-10T13:00:00Z",
+                    },
+                ],
+            ],
+        }
+        self.related_mrs_paged: dict[tuple[int, int], list[list[dict]]] = {
+            (501, 156): [
+                [
+                    {
+                        "id": 10101,
+                        "iid": 101,
+                        "project_id": 501,
+                        "target_project_id": 501,
+                        "title": "Add streaming trace support",
+                        "state": "closed",
+                        "source_branch": "feat/streaming-trace",
+                        "target_branch": "main",
+                        "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                        "labels": [],
+                        "created_at": "2026-12-08T09:00:00Z",
+                        "updated_at": "2026-12-10T11:00:00Z",
+                    },
+                ],
+                [
+                    {
+                        "id": 10102,
+                        "iid": 102,
+                        "project_id": 501,
+                        "target_project_id": 501,
+                        "title": "Ready to merge feature",
+                        "state": "closed",
+                        "source_branch": "feat/merge-target",
+                        "target_branch": "main",
+                        "author": {"id": 42, "username": "alice", "name": "Alice Dev"},
+                        "labels": [],
+                        "created_at": "2026-12-08T10:00:00Z",
+                        "updated_at": "2026-12-10T14:00:00Z",
+                    },
+                ],
+            ],
+        }
+
+    SWARM_LABELS = [
+        {"id": 7101, "name": "Ready", "color": "#428bca"},
+        {"id": 7102, "name": "Doing", "color": "#d9534f"},
+        {"id": 7103, "name": "swarm-multi", "color": "#5cb85c"},
+    ]
+
+    def set_swarm_workflow(self, mode: str | None) -> None:
+        if self.swarm_original_mr is not None:
+            self.mrs[(501, 101)] = self.swarm_original_mr
+            self.swarm_original_mr = None
+        self.swarm_workflow = mode
+        self.swarm_issues.clear()
+        self.set_swarm_board_case(None)
+        if mode == "wide":
+            for iid in range(300, 325):
+                issue = {
+                    **self.issues[(501, 156)],
+                    "id": 501000 + iid,
+                    "iid": iid,
+                    "title": f"Workflow cap #{iid}",
+                    "description": "Bulk Swarm admission fixture.",
+                    "web_url": f"https://gitlab.mock.local/alice/demo-repo/-/issues/{iid}",
+                    "references": {"full": f"alice/demo-repo#{iid}"},
+                    "updated_at": f"2026-12-12T10:{324 - iid:02d}:00Z",
+                }
+                self.swarm_issues[(501, iid)] = issue
+        iids = range(300, 325) if mode == "wide" else (156, 158, 160) if mode else ()
+        self.swarm_issue_labels = {iid: ["Ready", "swarm-multi"] for iid in iids}
+
+    def set_swarm_board_case(self, board_case: str | None) -> None:
+        self.swarm_recheck_release.set()
+        self.swarm_recheck_release = threading.Event()
+        self.swarm_issue_reads = 0
+        self.swarm_board_case = board_case
+
+    def issue_fixture(self, key: tuple[int, int]) -> dict | None:
+        return self.swarm_issues.get(key) or self.issues.get(key)
+
+    # Dedicated 54–56 overlay: replace only the selected issues' relations.
+    # In mixed mode, #156 is held on page 2, #158 is eligible, #160 is existing work.
+    def swarm_relation_pages(self, key: tuple[int, int], relation: str) -> list[list[dict]] | None:
+        pid, iid = key
+        if pid != 501 or iid not in self.swarm_issue_labels:
+            return None
+        held = self.swarm_workflow == "all-held" or (self.swarm_workflow == "mixed" and iid == 156)
+        verify_only = self.swarm_workflow == "all-verify-only" or (self.swarm_workflow == "verify-lead" and iid == 156)
+        existing = self.swarm_workflow == "mixed" and iid == 160
+        history = self.swarm_workflow == "mixed" and iid in (158, 160) and relation == "related_merge_requests"
+        if not (((held or verify_only) and relation == "closed_by") or history):
+            return [[]]
+        mr = {
+            "id": 12000 + iid,
+            "iid": iid,
+            "project_id": pid,
+            "source_project_id": pid,
+            "target_project_id": pid,
+            "source_branch": f"fix/fixture-{iid}",
+            "target_branch": "main" if held else "dev",
+            "state": "opened" if existing else "merged",
+            "title": f"Fixture merge request {iid}",
+        }
+        if history:
+            # Mere mentions, one predating the issue and one newer. Only
+            # #160 also has live work, deliberately on the following page.
+            past = [
+                {**mr, "id": 18000 + iid, "iid": 600 + iid, "state": "merged", "merged_at": "2026-11-01T00:00:00Z"},
+                {**mr, "id": 19000 + iid, "iid": 700 + iid, "state": "merged", "merged_at": "2026-12-15T00:00:00Z"},
+            ]
+            return [past, [mr]] if existing else [past]
+        if iid != 156:
+            return [[mr]]
+        # The first page has only an abandoned MR; only the next page
+        # supplies integration evidence. GitLab need not return an empty page.
+        abandoned = {
+            **mr,
+            "id": mr["id"] + 1000,
+            "iid": mr["iid"] + 1000,
+            "source_branch": f"fix/abandoned-{iid}",
+            "state": "closed",
+        }
+        return [[abandoned], [mr]]
+
+    def swarm_label_update(self, variables: dict, inp: dict) -> dict:
+        # Called with the state lock held. Only the fixed, ID-only mutation
+        # is supported; neither the issue scope nor labels come from names.
+        widget = inp.get("labelsWidget")
+        key = next(
+            ((501, iid) for iid in self.swarm_issue_labels if inp["id"] == self.issue_work_item_gid(501, iid)),
+            None,
+        )
+        labels = {f"gid://gitlab/Label/{label['id']}": label["name"] for label in self.SWARM_LABELS}
+        if set(variables) != {"input"} or key is None or not isinstance(widget, dict):
+            return {"errors": ["Invalid work item label update"], "workItem": None}
+        if not widget or set(widget) - {"addLabelIds", "removeLabelIds"}:
+            return {"errors": ["Only label ID differentials are supported"], "workItem": None}
+        added, removed = widget.get("addLabelIds", []), widget.get("removeLabelIds", [])
+        if not isinstance(added, list) or not isinstance(removed, list) or any(
+            not isinstance(gid, str) or gid not in labels for gid in added + removed
+        ):
+            return {"errors": ["Unknown label ID"], "workItem": None}
+        _, iid = key
+        names = self.swarm_issue_labels[iid]
+        for gid in removed:
+            if labels[gid] in names:
+                names.remove(labels[gid])
+        for gid in added:
+            if labels[gid] not in names:
+                names.append(labels[gid])
+        return {
+            "errors": [],
+            "workItem": {"id": inp["id"], "iid": str(iid), "project": {"fullPath": self.projects[0]["path_with_namespace"]}},
+        }
+
+    def issue_work_item_gid(self, pid: int, iid: int) -> str:
+        issue = self.issue_fixture((pid, iid))
+        return f"gid://gitlab/WorkItem/{issue['id'] if issue is not None else pid * 1000 + iid}"
+
     def resolve_project_id(self, seg: str) -> int | None:
         decoded = unquote(seg)
         if decoded.isdigit():
@@ -602,6 +1064,110 @@ class MockState:
             if p["path_with_namespace"].lower() == decoded.lower():
                 return p["id"]
         return None
+
+    MR_FILTER_FIXTURE_PROJECT = {
+        "id": 503,
+        "path_with_namespace": "alice/filter-demo",
+        "name": "filter-demo",
+        "default_branch": "main",
+        "web_url": "https://gitlab.mock.local/alice/filter-demo",
+    }
+
+    def _mr_filter_fixture_mrs(self) -> dict[tuple[int, int], dict]:
+        alice = {"id": 42, "username": "alice", "name": "Alice Dev"}
+        bruno = {"id": 43, "username": "bruno", "name": "Bruno"}
+
+        def make(
+            iid: int,
+            title: str,
+            draft: bool,
+            author: dict,
+            assignees: list[dict],
+            reviewers: list[dict],
+            labels: list[str],
+            milestone: dict | None,
+            source_branch: str,
+            target_branch: str,
+            updated_at: str,
+            state: str = "opened",
+        ) -> dict:
+            sha = f"{iid:040x}"
+            return {
+                "id": 503000 + iid,
+                "iid": iid,
+                "project_id": 503,
+                "target_project_id": 503,
+                "source_project_id": 503,
+                "title": title,
+                "description": f"MR filter fixture !{iid}.",
+                "state": state,
+                "draft": draft,
+                "work_in_progress": draft,
+                "has_conflicts": False,
+                "merge_status": "can_be_merged",
+                "detailed_merge_status": "mergeable",
+                "source_branch": source_branch,
+                "target_branch": target_branch,
+                "sha": sha,
+                "diff_refs": {
+                    "base_sha": f"{iid + 1000:040x}",
+                    "start_sha": f"{iid + 2000:040x}",
+                    "head_sha": sha,
+                },
+                "squash": False,
+                "force_remove_source_branch": False,
+                "user_notes_count": 0,
+                "changes_count": "1",
+                "author": copy.deepcopy(author),
+                "assignees": [copy.deepcopy(u) for u in assignees],
+                "reviewers": [copy.deepcopy(u) for u in reviewers],
+                "labels": list(labels),
+                "milestone": copy.deepcopy(milestone),
+                "head_pipeline": None,
+                "web_url": f"https://gitlab.mock.local/alice/filter-demo/-/merge_requests/{iid}",
+                "references": {"full": f"alice/filter-demo!{iid}"},
+                "created_at": updated_at,
+                "updated_at": updated_at,
+            }
+
+        return {
+            (503, 301): make(
+                301, "Docs draft update", True, alice, [bruno], [alice], ["docs"],
+                {"id": 3, "title": "v0.2.0"}, "docs/update", "dev", "2026-12-10T16:05:00Z",
+            ),
+            (503, 302): make(
+                302, "Fix parser bug", False, alice, [alice], [bruno], ["bug"],
+                None, "fix/parser", "main", "2026-12-10T16:04:00Z",
+            ),
+            (503, 303): make(
+                303, "Feature gateway", False, bruno, [], [], ["api"],
+                {"id": 4, "title": "v1.0.0"}, "feat/gateway", "main", "2026-12-10T16:03:00Z",
+            ),
+            (503, 304): make(
+                304, "Chore cleanup", False, bruno, [alice], [alice], ["docs", "api"],
+                {"id": 4, "title": "v1.0.0"}, "chore/cleanup", "dev", "2026-12-10T16:02:00Z",
+            ),
+            (503, 305): make(
+                305, "Closed hotfix", False, alice, [], [bruno], ["bug"],
+                None, "hotfix/urgent", "main", "2026-12-10T16:01:00Z", state="closed",
+            ),
+        }
+
+    def set_mr_filter_fixtures(self, enabled: bool) -> list[int]:
+        if enabled:
+            if not any(p["id"] == 503 for p in self.projects):
+                self.projects.append(copy.deepcopy(self.MR_FILTER_FIXTURE_PROJECT))
+            fixtures = self._mr_filter_fixture_mrs()
+            for key in [k for k in self.mrs if k[0] == 503]:
+                self.mrs.pop(key, None)
+            self.mrs.update(fixtures)
+            return [301, 302, 303, 304, 305]
+        for key in [k for k in self.mrs if k[0] == 503]:
+            self.mrs.pop(key, None)
+        for key in [k for k in self.approvals if k[0] == 503]:
+            self.approvals.pop(key, None)
+        self.projects = [p for p in self.projects if p["id"] != 503]
+        return []
 
 
 def make_handler(state: MockState):
@@ -646,10 +1212,106 @@ def make_handler(state: MockState):
                     data = copy.deepcopy(state.requests)
                 self._send_json(200, data)
                 return True
+            if path == "/__swarm_workflow" and method == "POST":
+                body = self._read_json_body()
+                if not isinstance(body, dict) or len(body) != 1:
+                    self._send_json(400, {"message": "Expected one Swarm workflow control"})
+                    return True
+                with state.lock:
+                    if "mode" in body and body["mode"] in (
+                        None, "mixed", "all-held", "all-verify-only", "verify-lead", "wide", "eligible", "unsupported",
+                    ):
+                        state.set_swarm_workflow(body["mode"])
+                    elif (state.swarm_workflow and state.swarm_original_mr is None
+                          and isinstance(refs := body.get("mr_refs"), list) and len(refs) == 2
+                          and all(isinstance(ref, str) and re.fullmatch("[0-9a-f]{40}", ref) for ref in refs)):
+                        base, head = refs
+                        state.swarm_original_mr = state.mrs[(501, 101)]
+                        state.mrs[(501, 101)] = {
+                            **state.swarm_original_mr, "sha": head, "source_branch": "dev",
+                            "diff_refs": {"base_sha": base, "start_sha": base, "head_sha": head},
+                        }
+                    elif state.swarm_workflow and body.get("board_case") in ("manual", "cancel", "rest", "graphql"):
+                        state.set_swarm_board_case(body["board_case"])
+                    elif state.swarm_workflow and body.get("release_read") is True:
+                        state.swarm_recheck_release.set()
+                    else:
+                        self._send_json(400, {"message": "Unknown Swarm workflow fixture or control"})
+                        return True
+                self._send_json(200, {"ok": True})
+                return True
             if path == "/__reset_requests" and method == "POST":
                 with state.lock:
                     state.requests.clear()
                 self._send_json(200, {"ok": True})
+                return True
+            if path == "/__mr_filter_fixtures" and method == "POST":
+                body = self._read_json_body() or {}
+                if not isinstance(body, dict):
+                    body = {}
+                enabled = body.get("enabled") is True
+                with state.lock:
+                    iids = state.set_mr_filter_fixtures(enabled)
+                if enabled:
+                    self._send_json(200, {"enabled": True, "iids": iids})
+                else:
+                    self._send_json(200, {"enabled": False})
+                return True
+            if path == "/__issue_pagination" and method == "POST":
+                body = self._read_json_body() or {}
+                if not isinstance(body, dict):
+                    body = {}
+                if body.get("enabled") is True:
+                    try:
+                        count = int(body.get("count", 50))
+                    except (TypeError, ValueError):
+                        count = 50
+                    count = max(2, min(100, count))
+                    with state.lock:
+                        if not state.issue_pagination_keys:
+                            for k in range(1, count + 1):
+                                pid = 501 if k % 2 == 1 else 502
+                                iid = 9000 + k
+                                proj_path = "alice/demo-repo" if pid == 501 else "other/platform-api"
+                                updated_at = f"2027-01-01T{(k // 60):02d}:{(k % 60):02d}:00Z"
+                                state.issues[(pid, iid)] = {
+                                    "id": pid * 100000 + iid,
+                                    "iid": iid,
+                                    "project_id": pid,
+                                    "title": f"Paging fixture issue {k:03d}",
+                                    "description": "Paging regression fixture.",
+                                    "state": "opened",
+                                    "labels": ["paging"],
+                                    "author": copy.deepcopy(state.user),
+                                    "assignees": [],
+                                    "milestone": None,
+                                    "user_notes_count": 0,
+                                    "web_url": f"https://gitlab.mock.local/{proj_path}/-/issues/{iid}",
+                                    "references": {"full": f"{proj_path}#{iid}"},
+                                    "created_at": updated_at,
+                                    "updated_at": updated_at,
+                                }
+                                state.issue_pagination_keys.append((pid, iid))
+                        state.issue_paginate_enabled = True
+                        iids_desc = [
+                            state.issues[key]["iid"]
+                            for key in sorted(
+                                state.issue_pagination_keys,
+                                key=lambda key: state.issues[key]["updated_at"],
+                                reverse=True,
+                            )
+                        ]
+                    self._send_json(
+                        200,
+                        {"enabled": True, "count": len(state.issue_pagination_keys), "iids_desc": iids_desc},
+                    )
+                    return True
+                with state.lock:
+                    for key in state.issue_pagination_keys:
+                        state.issues.pop(key, None)
+                    state.issue_pagination_keys = []
+                    state.issue_paginate_enabled = False
+                self._send_json(200, {"enabled": False})
                 return True
             if path == "/__rotate_token" and method == "POST":
                 body = self._read_json_body() or {}
@@ -681,6 +1343,30 @@ def make_handler(state: MockState):
                     state.delay_rules.append((str(body.get("path_contains", "")), float(body.get("ms", 500)) / 1000.0))
                 self._send_json(200, {"ok": True})
                 return True
+            if path == "/__set_graphql_fullpath" and method == "POST":
+                body = self._read_json_body() or {}
+                with state.lock:
+                    state.graphql_fullpath_override = body.get("fullPath")
+                self._send_json(200, {"ok": True})
+                return True
+            if path == "/__set_workitem_error" and method == "POST":
+                body = self._read_json_body() or {}
+                with state.lock:
+                    state.graphql_workitem_error = body.get("error")
+                self._send_json(200, {"ok": True})
+                return True
+            if path == "/__set_features_unsupported" and method == "POST":
+                body = self._read_json_body() or {}
+                with state.lock:
+                    state.features_unsupported = bool(body.get("unsupported", False))
+                self._send_json(200, {"ok": True})
+                return True
+            if path == "/__set_features_error" and method == "POST":
+                body = self._read_json_body() or {}
+                with state.lock:
+                    state.features_error_mode = body.get("mode") or None
+                self._send_json(200, {"ok": True})
+                return True
             if path == "/__stats" and method == "GET":
                 with state.lock:
                     self._send_json(
@@ -698,6 +1384,196 @@ def make_handler(state: MockState):
                 self._send_text(200, "leaked")
                 return True
             return False
+
+        def _handle_graphql(self, body) -> None:
+            if not isinstance(body, dict):
+                self._send_json(400, {"errors": [{"message": "GraphQL body must be a JSON object"}]})
+                return
+            query_text = str(body.get("query", ""))
+            variables = body.get("variables") if isinstance(body.get("variables"), dict) else {}
+            op_name = str(body.get("operationName", "") or "")
+            if "workItemUpdate" in query_text or op_name == "workItemUpdate":
+                with state.lock:
+                    state.graphql_workitem_update_attempts += 1
+                    err_msg = state.graphql_workitem_error
+                if err_msg:
+                    self._send_json(200, {"errors": [{"message": err_msg}]})
+                    return
+                inp = variables.get("input") if isinstance(variables.get("input"), dict) else {}
+                # Strict schema: only {id, labelsWidget, statusWidget} allowed.
+                allowed = {"id", "labelsWidget", "statusWidget"}
+                extra = sorted(set(inp) - allowed)
+                if extra:
+                    self._send_json(200, {"errors": [{"message": f"Unknown WorkItemUpdateInput field(s): {', '.join(extra)}"}]})
+                    return
+                # Exactly one widget; GIDs must be existing-ID shapes.
+                has_labels = "labelsWidget" in inp
+                has_status = "statusWidget" in inp
+                if has_labels == has_status:
+                    self._send_json(200, {"errors": [{"message": "workItemUpdate requires exactly one of labelsWidget or statusWidget"}]})
+                    return
+                import re as _re
+                if not _re.fullmatch(r"gid://gitlab/WorkItem/\d+", str(inp.get("id", ""))):
+                    self._send_json(200, {"errors": [{"message": "workItemUpdate id must be a WorkItem GID"}]})
+                    return
+                with state.lock:
+                    swarm_update = state.swarm_label_update(variables, inp) if state.swarm_workflow else None
+                if swarm_update is not None:
+                    self._send_json(200, {"data": {"workItemUpdate": swarm_update}})
+                    return
+                self._send_json(200, {
+                    "data": {
+                        "workItemUpdate": {
+                            "errors": [],
+                            "workItem": {
+                                "id": inp.get("id"),
+                                "iid": variables.get("iid"),
+                                "project": {"fullPath": variables.get("fullPath")},
+                            },
+                        }
+                    }
+                })
+                return
+            if "workItemIdentity" in query_text or "workItem(" in query_text and "relatedBranches" not in query_text:
+                # Return the project identity fields selected by the fixed read.
+                fp = variables.get("fullPath") or ""
+                try:
+                    iid = int(variables.get("iid"))
+                except (TypeError, ValueError):
+                    iid = -1
+                pid = None
+                for p in state.projects:
+                    if p["path_with_namespace"].lower() == str(fp).lower():
+                        pid = p["id"]
+                        break
+                if pid is None or state.issue_fixture((pid, iid)) is None:
+                    self._send_json(200, {"data": {"namespace": {"fullPath": fp, "workItem": None}}})
+                    return
+                if pid == 501 and iid == 158 and state.swarm_board_case == "graphql":
+                    self._send_json(200, {
+                        "errors": [{"message": "Field 'workItem' doesn't exist on type 'Namespace'"}], "data": None,
+                    })
+                    return
+                reported_fp = state.graphql_fullpath_override or fp
+                project = {"fullPath": reported_fp}
+                if re.search(r"\bproject\s*\{[^}]*\bid\b", query_text):
+                    project["id"] = f"gid://gitlab/Project/{pid}"
+                self._send_json(200, {
+                    "data": {
+                        "namespace": {
+                            "fullPath": reported_fp,
+                            "workItem": {
+                                "id": state.issue_work_item_gid(pid, iid),
+                                "iid": iid,
+                                "project": project,
+                            },
+                        }
+                    }
+                })
+                return
+            if "relatedBranches" in query_text or op_name == "relatedBranches":
+                fp = variables.get("fullPath") or variables.get("projectPath") or ""
+                try:
+                    iid = int(variables.get("iid"))
+                except (TypeError, ValueError):
+                    iid = -1
+                pid = None
+                for p in state.projects:
+                    if p["path_with_namespace"].lower() == str(fp).lower():
+                        pid = p["id"]
+                        break
+                if pid is None:
+                    self._send_json(200, {"data": {"namespace": None}})
+                    return
+                if pid == 501 and iid == 160 and state.swarm_workflow == "unsupported":
+                    field = "widgets" if "widgets" in query_text else "features"
+                    self._send_json(200, {
+                        "errors": [{
+                            "message": f"Field '{field}' doesn't exist on type 'WorkItem'",
+                            "extensions": {"code": "undefinedField", "fieldName": field, "type": "WorkItem"},
+                        }],
+                        "data": None,
+                    })
+                    return
+                if state.features_error_mode == "undefinedField" and "widgets" not in query_text:
+                    self._send_json(200, {
+                        "errors": [
+                            {
+                                "message": "Field 'features' doesn't exist on type 'WorkItem'",
+                                "extensions": {
+                                    "code": "undefinedField",
+                                    "fieldName": "features",
+                                    "type": "WorkItem",
+                                },
+                            }
+                        ],
+                        "data": None,
+                    })
+                    return
+                if state.features_error_mode == "auth" and "widgets" not in query_text:
+                    self._send_json(200, {
+                        "errors": [{"message": "401 Unauthorized"}],
+                        "data": None,
+                    })
+                    return
+                with state.lock:
+                    if pid == 501 and iid in state.swarm_issue_labels:
+                        pages = [[{"name": "fix/issue-160"}]] if iid == 160 and state.swarm_workflow == "verify-lead" else []
+                    else:
+                        pages = state.related_branches_pages.get((pid, iid), [])
+                    after = variables.get("after")
+                    if after:
+                        m = re.match(r"page-(\d+)", str(after))
+                        idx = int(m.group(1)) if m else 1
+                    else:
+                        idx = 0
+                    if idx < 0 or idx >= len(pages):
+                        nodes, has_next, end_cursor = [], False, None
+                    else:
+                        nodes = copy.deepcopy(pages[idx])
+                        has_next = idx + 1 < len(pages)
+                        end_cursor = f"page-{idx + 1}"
+                    reported_fp = state.graphql_fullpath_override or fp
+                    project = {"fullPath": reported_fp}
+                    if re.search(r"\bproject\s*\{[^}]*\bid\b", query_text):
+                        project["id"] = f"gid://gitlab/Project/{pid}"
+                    compare_selected = re.search(r"\bnodes\s*\{[^}]*\bcomparePath\b", query_text)
+                    for node in nodes:
+                        if compare_selected:
+                            node.setdefault("comparePath", None)
+                        else:
+                            node.pop("comparePath", None)
+                    wi_payload = {
+                        "id": state.issue_work_item_gid(pid, iid),
+                        "iid": iid,
+                        "project": project,
+                    }
+                    if "widgets" in query_text and "WorkItemWidgetDevelopment" in query_text:
+                        # Legacy document: serve the widgets inline fragment.
+                        widget = {
+                            "relatedBranches": {
+                                "nodes": nodes,
+                                "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                            },
+                        }
+                        if re.search(r"\bwidgets\s*\{\s*__typename\b", query_text):
+                            widget["__typename"] = "WorkItemWidgetDevelopment"
+                        wi_payload["widgets"] = [widget]
+                    elif state.features_unsupported:
+                        # features.development path unsupported: no connection.
+                        wi_payload["features"] = {"development": None}
+                    else:
+                        wi_payload["features"] = {
+                            "development": {
+                                "relatedBranches": {
+                                    "nodes": nodes,
+                                    "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                                }
+                            }
+                        }
+                    self._send_json(200, {"data": {"namespace": {"workItem": wi_payload}}})
+                return
+            self._send_json(200, {"errors": [{"message": f"Unsupported GraphQL operation: {op_name or query_text[:40]}"}]})
 
         def _dispatch(self, method: str) -> None:
             parsed = urlparse(self.path)
@@ -743,11 +1619,14 @@ def make_handler(state: MockState):
                 self._send_json(401, {"message": "401 Unauthorized"})
                 return
 
+            rel = path[len("/api/v4") :] if path.startswith("/api/v4") else path
+
+            # GraphQL lives at /api/graphql (outside /api/v4); handle before the v4 guard.
+            if method == "POST" and path == "/api/graphql":
+                return self._handle_graphql(body)
             if not path.startswith("/api/v4"):
                 self._send_json(404, {"message": "Not Found"})
                 return
-
-            rel = path[len("/api/v4") :]
 
             if method == "GET" and rel == "/user":
                 self._send_json(200, state.user)
@@ -785,10 +1664,12 @@ def make_handler(state: MockState):
 
             # Global Issues list: intentionally omits x-total to verify Prev/Next pagination fallback.
             if method == "GET" and rel == "/issues":
+                if self._reject_invalid_issue_order_by(query):
+                    return
                 with state.lock:
                     all_issues = [copy.deepcopy(it) for it in state.issues.values()]
                 filtered = self._filter_issues(all_issues, query)
-                self._send_json(200, filtered, {"x-next-page": "", "x-prev-page": ""})
+                self._send_issue_list_response(filtered, query, {"x-next-page": "", "x-prev-page": ""})
                 return
 
             parts = [p for p in rel.split("/") if p]
@@ -810,6 +1691,8 @@ def make_handler(state: MockState):
 
             # Group Issues list: /groups/<enc>/issues
             if len(parts) == 3 and parts[0] == "groups" and parts[2] == "issues" and method == "GET":
+                if self._reject_invalid_issue_order_by(query):
+                    return
                 grp = unquote(parts[1]).lower()
                 with state.lock:
                     all_issues = [
@@ -818,11 +1701,52 @@ def make_handler(state: MockState):
                         if it["references"]["full"].lower().startswith(grp + "/")
                     ]
                 filtered = self._filter_issues(all_issues, query)
-                self._send_json(
-                    200,
+                self._send_issue_list_response(
                     filtered,
+                    query,
                     {"x-total": str(len(filtered)), "x-total-pages": "1", "x-next-page": "", "x-prev-page": ""},
                 )
+                return
+
+            # Group Labels list: /groups/<id-or-enc-path>/labels
+            if len(parts) == 3 and parts[0] == "groups" and parts[2] == "labels" and method == "GET":
+                ref = unquote(parts[1]).lower()
+                group = next(
+                    (g for g in state.groups if str(g["id"]) == ref or g["full_path"].lower() == ref),
+                    None,
+                )
+                if group is None:
+                    self._send_json(404, {"message": "404 Group Not Found"})
+                    return
+                prefix = group["full_path"].lower() + "/"
+                with state.lock:
+                    names = {
+                        label
+                        for it in state.issues.values()
+                        if it["references"]["full"].lower().startswith(prefix)
+                        for label in it.get("labels", [])
+                        if isinstance(label, str) and label
+                    }
+                    names |= {
+                        label
+                        for m in state.mrs.values()
+                        if m["references"]["full"].lower().startswith(prefix)
+                        for label in m.get("labels", [])
+                        if isinstance(label, str) and label
+                    }
+                items = [
+                    {"id": 6000 + idx, "name": name, "color": "#6699cc"}
+                    for idx, name in enumerate(sorted(names), start=1)
+                ]
+                self._send_json(
+                    200,
+                    items,
+                    {"x-next-page": "", "x-total": str(len(items)), "x-total-pages": "1"},
+                )
+                return
+
+            if state.swarm_workflow and method == "GET" and parts == ["groups", "alice", "boards"]:
+                self._send_json(200, [], {"x-next-page": ""})
                 return
 
             # Project routes: /projects/<ref>/...
@@ -833,11 +1757,64 @@ def make_handler(state: MockState):
                     return
 
                 if len(parts) == 2 and method == "GET":
-                    self._send_json(200, {
+                    project = {
                         "id": pid,
+                        "default_branch": "main",
                         "only_allow_merge_if_pipeline_succeeds": True,
                         "allow_merge_on_skipped_pipeline": pid == 501,
-                    })
+                    }
+                    fixture = next((p for p in state.projects if p["id"] == pid), None)
+                    if fixture is not None:
+                        project.update(fixture)
+                    self._send_json(200, project)
+                    return
+
+                if state.swarm_workflow and pid == 501 and len(parts) == 3 and method == "GET":
+                    if parts[2] == "labels":
+                        self._send_json(200, state.SWARM_LABELS, {"x-next-page": ""})
+                        return
+                    if parts[2] == "boards":
+                        if state.swarm_board_case == "rest":
+                            self._send_json(404, {"message": "404 Issue boards unavailable"})
+                            return
+                        self._send_json(200, [{
+                            "id": 41,
+                            "name": "Issue workflow",
+                            "lists": [
+                                {"id": n, "label": label, "position": n - 1}
+                                for n, label in enumerate(state.SWARM_LABELS[:2], start=1)
+                            ],
+                        }], {"x-next-page": ""})
+                        return
+
+                # /projects/<pid>/labels (the Swarm board branch above stays fixed).
+                if len(parts) == 3 and parts[2] == "labels" and method == "GET":
+                    with state.lock:
+                        names = {
+                            label
+                            for (p, _), it in state.issues.items()
+                            if p == pid
+                            for label in it.get("labels", [])
+                            if isinstance(label, str) and label
+                        }
+                        names |= {
+                            label
+                            for (p, _), m in state.mrs.items()
+                            if p == pid
+                            for label in m.get("labels", [])
+                            if isinstance(label, str) and label
+                        }
+                    if pid == 501:
+                        names |= {"bug", "ci", "ui", "docs"}
+                    items = [
+                        {"id": 6000 + idx, "name": name, "color": "#6699cc"}
+                        for idx, name in enumerate(sorted(names), start=1)
+                    ]
+                    self._send_json(
+                        200,
+                        items,
+                        {"x-next-page": "", "x-total": str(len(items)), "x-total-pages": "1"},
+                    )
                     return
 
                 # /projects/<pid>/merge_requests
@@ -1213,12 +2190,15 @@ def make_handler(state: MockState):
                 # /projects/<pid>/issues (GET list, POST create)
                 if len(parts) == 3 and parts[2] == "issues":
                     if method == "GET":
+                        if self._reject_invalid_issue_order_by(query):
+                            return
                         with state.lock:
-                            proj_issues = [copy.deepcopy(it) for (p, _), it in state.issues.items() if p == pid]
+                            source = state.swarm_issues if state.swarm_workflow == "wide" and pid == 501 else state.issues
+                            proj_issues = [copy.deepcopy(it) for (p, _), it in source.items() if p == pid]
                         filtered = self._filter_issues(proj_issues, query)
-                        self._send_json(
-                            200,
+                        self._send_issue_list_response(
                             filtered,
+                            query,
                             {
                                 "x-total": str(len(filtered)),
                                 "x-total-pages": "1",
@@ -1270,18 +2250,54 @@ def make_handler(state: MockState):
                     iid = int(parts[3])
                     key = (pid, iid)
                     with state.lock:
-                        iss = state.issues.get(key)
+                        iss = state.issue_fixture(key)
                     if iss is None:
                         self._send_json(404, {"message": "404 Issue Not Found"})
                         return
+                    if len(parts) == 5 and method == "GET" and parts[4] in ("closed_by", "related_merge_requests"):
+                        relation = parts[4]
+                        if key == (501, 156) and state.swarm_workflow == "unsupported" and relation == "closed_by":
+                            self._send_json(404, {"message": "404 Closed-by merge requests unavailable"})
+                            return
+                        with state.lock:
+                            pages = state.swarm_relation_pages(key, relation)
+                            if pages is None:
+                                paged = state.closed_by_paged if relation == "closed_by" else state.related_mrs_paged
+                                pages = paged.get(key)
+                            if pages is not None:
+                                page = max(1, int(query.get("page", "1") or "1"))
+                                if page > len(pages):
+                                    self._send_json(200, [], {"x-next-page": "", "x-prev-page": ""})
+                                    return
+                                hdrs = {"x-next-page": str(page + 1) if page < len(pages) else "", "x-prev-page": str(page - 1) if page > 1 else ""}
+                                self._send_json(200, copy.deepcopy(pages[page - 1]), hdrs)
+                                return
+                            relations = state.closed_by if relation == "closed_by" else state.related_merge_requests
+                            self._send_json(200, copy.deepcopy(relations.get(key, [])))
+                        return
                     if len(parts) == 4:
                         if method == "GET":
+                            release = None
                             with state.lock:
-                                self._send_json(200, copy.deepcopy(state.issues[key]))
+                                issue = copy.deepcopy(iss)
+                                if key == (501, 158) and state.swarm_board_case in ("manual", "cancel"):
+                                    state.swarm_issue_reads += 1
+                                    if state.swarm_issue_reads == 2:
+                                        # The first read let the host choose Ready → Doing;
+                                        # model a manual move or hold its recheck for pane close.
+                                        if state.swarm_board_case == "manual":
+                                            state.swarm_issue_labels[iid] = ["In review", "swarm-multi"]
+                                        else:
+                                            release = state.swarm_recheck_release
+                                if pid == 501 and iid in state.swarm_issue_labels:
+                                    issue["labels"] = state.swarm_issue_labels[iid][:]
+                            if release is not None:
+                                release.wait(8)
+                            self._send_json(200, issue)
                             return
                         if method == "PUT":
                             with state.lock:
-                                cur = state.issues[key]
+                                cur = iss
                                 if isinstance(body, dict):
                                     if body.get("state_event") == "close":
                                         cur["state"] = "closed"
@@ -1341,45 +2357,214 @@ def make_handler(state: MockState):
             self._send_json(404, {"message": f"Unhandled mock route: {method} {path}"})
 
         def _filter_mrs(self, items: list[dict], query: dict) -> list[dict]:
-            st = query.get("state", "opened")
-            search = str(query.get("search", "")).lower()
-            reviewer = str(query.get("reviewer_username", "")).lower()
+            st = _query_scalar(query, "state") or "opened"
+            search = _query_scalar(query, "search").lower()
+            scope = _query_scalar(query, "scope").lower()
+            required_labels = _query_label_values(query, "labels")
+            excluded_labels = _query_label_values(query, "not[labels]")
+            author = _query_scalar(query, "author_username").lower()
+            not_author = _query_scalar(query, "not[author_username]").lower()
+            assignees = [
+                v.lower()
+                for v in _query_values(query, "assignee_username", "assignee_username[]")
+            ]
+            not_assignees = [
+                v.lower()
+                for v in _query_values(
+                    query, "not[assignee_username]", "not[assignee_username][]"
+                )
+            ]
+            reviewers = [
+                v.lower()
+                for v in _query_values(query, "reviewer_username", "reviewer_username[]")
+            ]
+            not_reviewers = [
+                v.lower()
+                for v in _query_values(
+                    query, "not[reviewer_username]", "not[reviewer_username][]"
+                )
+            ]
+            milestone = _query_scalar(query, "milestone")
+            not_milestone = _query_scalar(query, "not[milestone]")
+            source_branch = _query_scalar(query, "source_branch")
+            target_branch = _query_scalar(query, "target_branch")
+            draft_raw = _query_scalar(query, "draft").lower()
+            wip_raw = _query_scalar(query, "wip").lower()
+            me = state.user
+            me_id = me.get("id")
+            me_username = str(me.get("username", "")).lower()
             out = []
             for m in items:
                 if st != "all" and m["state"] != st:
                     continue
                 if search and search not in m["title"].lower() and search not in m["description"].lower():
                     continue
-                if reviewer:
-                    revs = [r.get("username", "").lower() for r in m.get("reviewers", [])]
-                    if reviewer not in revs:
+                if scope == "created_by_me":
+                    m_author = m.get("author") or {}
+                    if not (
+                        (me_id is not None and m_author.get("id") == me_id)
+                        or str(m_author.get("username", "")).lower() == me_username
+                    ):
+                        continue
+                elif scope == "assigned_to_me":
+                    if not any(
+                        (me_id is not None and u.get("id") == me_id)
+                        or str(u.get("username", "")).lower() == me_username
+                        for u in m.get("assignees", [])
+                    ):
+                        continue
+                elif scope == "review_requested":
+                    if not any(
+                        (me_id is not None and u.get("id") == me_id)
+                        or str(u.get("username", "")).lower() == me_username
+                        for u in m.get("reviewers", [])
+                    ):
+                        continue
+                mlabels = set(m.get("labels", []))
+                if required_labels and not all(label in mlabels for label in required_labels):
+                    continue
+                if excluded_labels and any(label in mlabels for label in excluded_labels):
+                    continue
+                author_name = str((m.get("author") or {}).get("username", "")).lower()
+                if author and author_name != author:
+                    continue
+                if not_author and author_name == not_author:
+                    continue
+                m_assignees = [
+                    str(u.get("username", "")).lower() for u in m.get("assignees", [])
+                ]
+                if assignees and not any(u in m_assignees for u in assignees):
+                    continue
+                if not_assignees and any(u in m_assignees for u in not_assignees):
+                    continue
+                m_reviewers = [
+                    str(u.get("username", "")).lower() for u in m.get("reviewers", [])
+                ]
+                if reviewers and not any(u in m_reviewers for u in reviewers):
+                    continue
+                if not_reviewers and any(u in m_reviewers for u in not_reviewers):
+                    continue
+                ms = m.get("milestone")
+                title = str(ms.get("title", "")) if isinstance(ms, dict) else ""
+                if milestone:
+                    low = milestone.lower()
+                    if low == "none":
+                        if ms is not None:
+                            continue
+                    elif low == "any":
+                        if ms is None:
+                            continue
+                    elif title != milestone:
+                        continue
+                if not_milestone:
+                    low = not_milestone.lower()
+                    if low == "none":
+                        if ms is None:
+                            continue
+                    elif low == "any":
+                        if ms is not None:
+                            continue
+                    elif title == not_milestone:
+                        continue
+                if source_branch and m.get("source_branch") != source_branch:
+                    continue
+                if target_branch and m.get("target_branch") != target_branch:
+                    continue
+                is_draft = bool(m.get("draft") or m.get("work_in_progress"))
+                if draft_raw in ("true", "false"):
+                    want = draft_raw == "true"
+                    if is_draft != want:
+                        continue
+                if wip_raw in ("yes", "no"):
+                    want = wip_raw == "yes"
+                    if is_draft != want:
                         continue
                 out.append(m)
-            order_by = query.get("order_by", "updated_at")
-            reverse = query.get("sort", "desc") != "asc"
+            order_by = _query_scalar(query, "order_by") or "updated_at"
+            reverse = _query_scalar(query, "sort") != "asc"
             if order_by == "title":
                 out.sort(key=lambda m: m["title"].lower(), reverse=reverse)
             else:
                 out.sort(key=lambda m: m["updated_at"], reverse=reverse)
             return out
 
+        def _reject_invalid_issue_order_by(self, query: dict) -> bool:
+            ob = query.get("order_by", "updated_at")
+            if isinstance(ob, list):
+                ob = ob[0] if ob else "updated_at"
+            if ob is None or ob == "":
+                ob = "updated_at"
+            if ob not in VALID_ISSUE_ORDER_BY:
+                self._send_json(400, {"message": "400 Bad Request: order_by does not have a valid value"})
+                return True
+            return False
+
         def _filter_issues(self, items: list[dict], query: dict) -> list[dict]:
-            st = query.get("state", "opened")
-            search = str(query.get("search", "")).lower()
+            st = _query_scalar(query, "state") or "opened"
+            search = _query_scalar(query, "search").lower()
+            raw_labels = query.get("labels", "")
+            label_parts: list[str] = []
+            if isinstance(raw_labels, list):
+                for part in raw_labels:
+                    label_parts.extend(str(part).split(","))
+            elif raw_labels:
+                label_parts.extend(str(raw_labels).split(","))
+            required_labels = [s.strip() for s in label_parts if s.strip()]
+            excluded_labels = _query_label_values(query, "not[labels]")
             out = []
             for it in items:
                 if st != "all" and it["state"] != st:
                     continue
                 if search and search not in it["title"].lower() and search not in it["description"].lower():
                     continue
+                issue_labels = set(it.get("labels", []))
+                if required_labels and not all(label in issue_labels for label in required_labels):
+                    continue
+                if excluded_labels and any(label in issue_labels for label in excluded_labels):
+                    continue
                 out.append(it)
-            order_by = query.get("order_by", "updated_at")
-            reverse = query.get("sort", "desc") != "asc"
+            order_by = _query_scalar(query, "order_by") or "updated_at"
+            reverse = _query_scalar(query, "sort") != "asc"
             if order_by == "title":
                 out.sort(key=lambda it: it["title"].lower(), reverse=reverse)
+            elif order_by == "created_at":
+                out.sort(key=lambda it: it["created_at"], reverse=reverse)
+            elif order_by == "iid":
+                out.sort(key=lambda it: it["iid"], reverse=reverse)
             else:
                 out.sort(key=lambda it: it["updated_at"], reverse=reverse)
             return out
+
+        def _send_issue_list_response(self, filtered: list[dict], query: dict, base_headers: dict) -> None:
+            if not state.issue_paginate_enabled:
+                self._send_json(200, filtered, base_headers)
+                return
+            try:
+                per_page = int(query.get("per_page", "25") or 25)
+            except (TypeError, ValueError):
+                per_page = 25
+            per_page = max(1, per_page)
+            try:
+                page = int(query.get("page", "1") or 1)
+            except (TypeError, ValueError):
+                page = 1
+            page = max(1, page)
+            start = (page - 1) * per_page
+            items = filtered[start : start + per_page]
+            total = len(filtered)
+            total_pages = (total + per_page - 1) // per_page
+            next_p = str(page + 1) if start + per_page < total else ""
+            prev_p = str(page - 1) if page > 1 else ""
+            self._send_json(
+                200,
+                items,
+                {
+                    "x-total": str(total),
+                    "x-total-pages": str(total_pages),
+                    "x-next-page": next_p,
+                    "x-prev-page": prev_p,
+                },
+            )
 
         def do_GET(self) -> None:
             self._dispatch("GET")

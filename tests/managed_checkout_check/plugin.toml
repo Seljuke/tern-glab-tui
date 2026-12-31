@@ -1,0 +1,5 @@
+schema = 1
+id = "managed-checkout-check"
+name = "Managed Checkout Check"
+version = "0.0.1"
+host = "plugin/host.luau"

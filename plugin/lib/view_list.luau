@@ -42,6 +42,50 @@ local function mr_status_cell(mr: any): { text: string, dot: string }
 	return { text = "Open", dot = "success" }
 end
 
+local function format_users(users: any): string
+	if type(users) ~= "table" then
+		return "—"
+	end
+	local out: { string } = {}
+	for i = 1, #users do
+		local u = users[i]
+		if type(u) == "table" then
+			local name: string? = nil
+			if type(u.username) == "string" and u.username ~= "" then
+				name = u.username
+			elseif type(u.name) == "string" and u.name ~= "" then
+				name = u.name
+			end
+			if name ~= nil then
+				table.insert(out, "@" .. name)
+			end
+		end
+	end
+	if #out == 0 then
+		return "—"
+	end
+	return table.concat(out, ", ")
+end
+
+local function format_labels_text(labels: any): string
+	if type(labels) ~= "table" or #labels == 0 then
+		return "—"
+	end
+	local out: { string } = {}
+	for i = 1, math.min(#labels, 4) do
+		if type(labels[i]) == "string" and labels[i] ~= "" then
+			table.insert(out, labels[i])
+		end
+	end
+	if #out == 0 then
+		return "—"
+	end
+	if #labels > 4 then
+		table.insert(out, "+" .. tostring(#labels - 4))
+	end
+	return table.concat(out, ", ")
+end
+
 local function context_button_label(state: any): (string, string)
 	if state.context.kind == "project" and type(state.context.path) == "string" then
 		return state.context.path, "folder"
@@ -49,6 +93,25 @@ local function context_button_label(state: any): (string, string)
 		return state.context.path .. " (group)", "users"
 	end
 	return "All projects", "globe"
+end
+
+-- Keep the stage and its action together. In Issues the controls share
+-- the existing toolbar; detail and MR screens use a row below their nav.
+function M.checkout_controls(state: any, children: { any }, at: number?)
+	local notice = state.clone_notice
+	if not state.clone_status and not notice then return end
+	local ui = tern.ui
+	local row = if at then {} else children
+	if state.clone_status then
+		table.insert(row, ui.node("spinner", { key = "clone_progress", style = "dots", label = state.clone_status }))
+		table.insert(row, ui.button("Cancel clone", { key = "cancel_clone_btn", actions = { click = "cancel_clone" } }))
+	else
+		table.insert(row, ui.text({ ui.span(notice.text, "warning") }))
+		table.insert(row, ui.button("Dismiss", { key = "dismiss_clone_btn", variant = "quiet", actions = { click = "dismiss_clone" } }))
+	end
+	if at then
+		table.insert(children, at, ui.node("row", { key = "checkout", align = "center", gap = "sm", wrap = true }, row))
+	end
 end
 
 function M.render_chrome(state: any, opts: { title: string, busy: boolean }): { any }
@@ -112,6 +175,15 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 	local now_unix = os.time()
 	local chrome = M.render_chrome(state, { title = "GitLab", busy = state.list_loading })
 
+	local mr_label_count = 0
+	if type(state.labels_filter) == "table" then
+		mr_label_count += #state.labels_filter
+	end
+	if type(state.labels_excluded) == "table" then
+		mr_label_count += #state.labels_excluded
+	end
+	local mr_filter_count = state_mod.mr_filter_count(state)
+
 	-- Toolbar row
 	local toolbar = ui.node("row", { key = "toolbar", gap = "sm", align = "center", wrap = true }, {
 		ui.node("tabs", {
@@ -147,9 +219,24 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			placeholder = "Search MRs (/)…",
 			grow = 1,
 		}),
+		ui.button(if mr_label_count > 0 then string.format("Labels (%d)", mr_label_count) else "Labels", {
+			key = "mr_labels_btn",
+			variant = "default",
+			keys = { "l" },
+			title = "Filter by labels",
+			actions = { click = "open_mr_labels" },
+		}),
+		ui.button(if mr_filter_count > 0 then string.format("Filters (%d)", mr_filter_count) else "Filters", {
+			key = "mr_filters_btn",
+			variant = "default",
+			keys = { "f" },
+			title = "Filter merge requests",
+			actions = { click = "open_mr_filters" },
+		}),
 	})
 
 	local main_children: { any } = { chrome[1], chrome[2], toolbar }
+	M.checkout_controls(state, main_children, 4)
 
 	-- 4-state body
 	if state.list_loading and #state.mrs == 0 and state.list_error == nil then
@@ -221,6 +308,9 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			table.insert(cols, { id = "project", head = "Project", truncate = "middle", priority = 5 })
 		end
 		table.insert(cols, { id = "author", head = "Author", priority = 6 })
+		table.insert(cols, { id = "assignee", head = "Assignee", truncate = "end", priority = 6 })
+		table.insert(cols, { id = "reviewers", head = "Reviewers", truncate = "end", priority = 5 })
+		table.insert(cols, { id = "labels", head = "Labels", truncate = "end", priority = 4 })
 		table.insert(cols, { id = "branch", head = "Branch", mono = true, truncate = "middle", priority = 3 })
 		table.insert(cols, { id = "status", head = "Status", priority = 7 })
 		table.insert(cols, { id = "notes", head = "Notes", align = "end", mono = true, priority = 4 })
@@ -238,10 +328,17 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			if type(mr.target_branch) == "string" and mr.target_branch ~= "" then
 				branch_str = branch_str .. " → " .. mr.target_branch
 			end
+			local assignee_list = mr.assignees
+			if (type(assignee_list) ~= "table" or #assignee_list == 0) and type(mr.assignee) == "table" then
+				assignee_list = { mr.assignee }
+			end
 			local cells: { [string]: any } = {
 				iid = "!" .. tostring(mr.iid or ""),
 				title = tostring(mr.title or "(untitled)"),
 				author = author_name,
+				assignee = format_users(assignee_list),
+				reviewers = format_users(mr.reviewers),
+				labels = format_labels_text(mr.labels),
 				branch = branch_str,
 				status = mr_status_cell(mr),
 				notes = tostring(mr.user_notes_count or 0),
@@ -252,7 +349,7 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			end
 			rows[i] = {
 				id = state_mod.mr_key(mr),
-				menu = { "Open MR", "Copy URL", "Open in Browser" },
+				menu = { "Open MR", "Open in agent", "Review with agent", "Copy URL", "Open in Browser" },
 				cells = cells,
 			}
 		end
@@ -330,8 +427,14 @@ function M.render(state: any, _cx: any): { main: any, dock: any }
 			ui.span(" state · ", "muted"),
 			ui.span("[/]", "key"),
 			ui.span(" page · ", "muted"),
+			ui.span("l", "key"),
+			ui.span(" labels · ", "muted"),
+			ui.span("f", "key"),
+			ui.span(" filters · ", "muted"),
 			ui.span("r", "key"),
 			ui.span(" refresh · ", "muted"),
+			ui.span("t", "key"),
+			ui.span(" review with agent · ", "muted"),
 			ui.span(",", "key"),
 			ui.span(" settings", "muted"),
 		}),

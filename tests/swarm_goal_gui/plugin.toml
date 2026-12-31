@@ -1,0 +1,6 @@
+# Appended in the disposable plugin only.
+[[blocks]]
+id = "fixture"
+title = "Swarm"
+icon = "merge"
+palette = false
