@@ -310,6 +310,189 @@ local function render_switcher_overlay(ui: any, state: any, ov: any): any
 	}, children)
 end
 
+local function render_labels_overlay(ui: any, state: any, ov: any): any
+	local is_issue = ov.kind == "issue_labels"
+	local key = if is_issue then "issue_labels" else "mr_labels"
+	local items = if is_issue then state_mod.filtered_issue_labels(state) else state_mod.filtered_mr_labels(state)
+	local sel_idx = math.clamp(math.floor(tonumber(ov.selected_idx) or 1), 1, math.max(1, #items))
+	local is_selected = if is_issue then state_mod.is_issue_label_selected else state_mod.is_mr_label_selected
+	local is_excluded = if is_issue then state_mod.is_issue_label_excluded else state_mod.is_mr_label_excluded
+	local toggle_act = if is_issue then "toggle_issue_label" else "toggle_mr_label"
+	local item_nodes = table.create(#items)
+	for i, name in items do
+		local prefix = if is_selected(state, name) then "[x] " elseif is_excluded(state, name) then "[-] " else "[ ] "
+		item_nodes[i] = ui.node("item", {
+			key = "l" .. tostring(i),
+			label = prefix .. name,
+			actions = { click = toggle_act .. "=" .. tostring(i) },
+		})
+	end
+
+	local inc = 0
+	local exc = 0
+	if is_issue then
+		local iss = state.issues
+		if type(iss) == "table" then
+			if type(iss.labels_filter) == "table" then
+				inc = #iss.labels_filter
+			end
+			if type(iss.labels_excluded) == "table" then
+				exc = #iss.labels_excluded
+			end
+		end
+	else
+		if type(state.labels_filter) == "table" then
+			inc = #state.labels_filter
+		end
+		if type(state.labels_excluded) == "table" then
+			exc = #state.labels_excluded
+		end
+	end
+
+	local clear_act = if is_issue then "clear_issue_labels" else "clear_mr_labels"
+	local not_act = if is_issue then "toggle_issue_label_not" else "toggle_mr_label_not"
+
+	local children: { any } = {
+		ui.node("input", {
+			key = "input",
+			text = ov.field.text,
+			cursor = ov.field.cursor,
+			anchor = ov.field.anchor,
+			icon = "search",
+			clear = true,
+			placeholder = "Search labels… (:not to exclude)",
+		}),
+		ui.text({
+			ui.span(
+				string.format(
+					"%d included · %d excluded · Up/Down move · Enter toggle · Shift+Enter :not · Esc unfocus/close",
+					inc,
+					exc
+				),
+				"muted"
+			),
+		}),
+		ui.node("list", {
+			key = "items",
+			selected = if #items > 0 then ("layer." .. key .. ".items.l" .. tostring(sel_idx)) else nil,
+			max = { lines = 12 },
+			empty = if ov.field.text ~= "" then "No matching labels." else "No labels found.",
+		}, item_nodes),
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Clear labels", {
+				key = "clear_labels_btn",
+				variant = "quiet",
+				actions = { click = clear_act },
+			}),
+			ui.button(":not", {
+				key = "not_btn",
+				variant = "quiet",
+				title = "Exclude selected label (Shift+Enter)",
+				actions = { click = not_act },
+			}),
+			ui.button("Done", {
+				key = "done_btn",
+				variant = "primary",
+				actions = { click = "close_overlay" },
+			}),
+		}),
+	}
+
+	return ui.node("overlay", {
+		key = key,
+		anchor = "top",
+		size = "md",
+		modal = true,
+		icon = "sliders",
+		head = "Filter by Labels",
+		meta = state.host or "",
+		foot = "layer." .. key .. ".foot",
+		actions = { outside = "close_overlay" },
+	}, children)
+end
+
+local function render_mr_filters_overlay(ui: any, state: any, ov: any): any
+	local fields = if type(ov.fields) == "table" then ov.fields else {}
+	local children: { any } = {}
+	local function add_field(key: string, label: string, placeholder: string)
+		local f = fields[key]
+		local field = if type(f) == "table" then f else state_mod.new_field("")
+		table.insert(children, ui.text({ ui.span(label, "strong") }))
+		table.insert(
+			children,
+			ui.node("input", {
+				key = key,
+				text = field.text,
+				cursor = field.cursor,
+				anchor = field.anchor,
+				placeholder = placeholder,
+			})
+		)
+	end
+	add_field("author", "Author", "username or :not username")
+	add_field("assignee", "Assignee", "username or :not username")
+	add_field("reviewer", "Reviewer", "username or :not username")
+	add_field("milestone", "Milestone", "title or :not title")
+	add_field("source_branch", "Source branch", "source branch")
+	add_field("target_branch", "Target branch", "target branch")
+	table.insert(children, ui.text({ ui.span("Draft", "strong") }))
+	table.insert(
+		children,
+		ui.node("tabs", {
+			key = "draft",
+			variant = "segmented",
+			active = ov.draft,
+			items = {
+				{ id = "any", label = "Any" },
+				{ id = "draft", label = "Draft" },
+				{ id = "ready", label = "Ready" },
+			},
+		})
+	)
+	table.insert(
+		children,
+		ui.text({
+			ui.span(
+				"Prefix Author, Assignee, Reviewer or Milestone with :not to exclude · Tab switches field · Ctrl+Enter / Cmd+Enter applies",
+				"muted"
+			),
+		})
+	)
+	table.insert(
+		children,
+		ui.node("row", { key = "foot", gap = "sm", justify = "end" }, {
+			ui.button("Clear", {
+				key = "clear_filters_btn",
+				variant = "quiet",
+				actions = { click = "clear_mr_filters_overlay" },
+			}),
+			ui.button("Cancel", {
+				key = "cancel_btn",
+				variant = "quiet",
+				keys = { "esc" },
+				actions = { click = "close_overlay" },
+			}),
+			ui.button("Apply", {
+				key = "submit_btn",
+				variant = "primary",
+				keys = { "cmd", "enter" },
+				actions = { click = "submit_overlay" },
+			}),
+		})
+	)
+	return ui.node("overlay", {
+		key = "mr_filters",
+		anchor = "center",
+		size = "md",
+		modal = true,
+		icon = "sliders",
+		head = "Filter Merge Requests",
+		meta = state.host or "",
+		foot = "layer.mr_filters.foot",
+		actions = { outside = "close_overlay" },
+	}, children)
+end
+
 local function render_job_log_overlay(ui: any, state: any, ov: any): any
 	local meta_parts: { string } = {}
 	if type(ov.job_stage) == "string" and ov.job_stage ~= "" then
@@ -748,6 +931,10 @@ function M.render(state: any): any?
 		node = render_merge_overlay(ui, state, ov)
 	elseif ov.kind == "switcher" then
 		node = render_switcher_overlay(ui, state, ov)
+	elseif ov.kind == "issue_labels" or ov.kind == "mr_labels" then
+		node = render_labels_overlay(ui, state, ov)
+	elseif ov.kind == "mr_filters" then
+		node = render_mr_filters_overlay(ui, state, ov)
 	elseif ov.kind == "job_log" then
 		node = render_job_log_overlay(ui, state, ov)
 	elseif ov.kind == "confirm" then

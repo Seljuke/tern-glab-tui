@@ -1,0 +1,26 @@
+#!/bin/sh
+# Serve only this fixture's HTTPS origin via the local bare upload-pack.
+# No URL rewrite, HTTP client or fallback to a real network transport.
+set -eu
+[ "$2" = https://gitlab.mock.local/alice/demo-repo.git ] || exit 90
+[ -d "$MANAGED_FIXTURE_ORIGIN/objects" ] || exit 91
+while IFS= read -r verb; do
+	case "$verb" in
+		capabilities) printf '*connect\n\n' ;;
+		'connect git-upload-pack')
+			printf 'upload-pack\n' >>"$MANAGED_FIXTURE_LOG"
+			if [ -f "$MANAGED_FIXTURE_LOG.pause" ]; then
+				: >"$MANAGED_FIXTURE_LOG.paused"
+				left=250
+				while [ ! -f "$MANAGED_FIXTURE_LOG.resume" ]; do
+					[ "$left" -gt 0 ] || exit 93
+					left=$((left - 1))
+					sleep 0.02
+				done
+			fi
+			printf '\n'
+			exec git upload-pack "$MANAGED_FIXTURE_ORIGIN"
+			;;
+		*) exit 92 ;;
+	esac
+done

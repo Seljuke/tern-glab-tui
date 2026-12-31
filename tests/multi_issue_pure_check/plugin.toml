@@ -1,0 +1,11 @@
+schema = 1
+id = "multi-issue-pure-check"
+name = "MultiIssuePure"
+version = "0.0.1"
+host = "plugin/host.luau"
+window = "plugin/window.luau"
+
+[[blocks]]
+id = "check"
+title = "MultiIssuePure"
+icon = "sparkle"

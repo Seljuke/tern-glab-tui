@@ -10,12 +10,41 @@ local M = {}
 local MAX_PAGINATION_PAGES = 5
 local MAX_JOB_TRACE_BYTES = 524288 -- 512 KiB rolling tail for streaming job traces
 
+-- GitLab REST /issues rejects unknown order_by values with 400; project/status
+-- are local-only column sorts and map to updated_at on the wire.
+local ALLOWED_ORDER_BY: { [string]: string } = {
+	updated = "updated_at",
+	updated_at = "updated_at",
+	created = "created_at",
+	created_at = "created_at",
+	title = "title",
+	priority = "priority",
+	due_date = "due_date",
+	weight = "weight",
+	iid = "iid",
+	milestone = "milestone",
+	label_priority = "label_priority",
+	relative_position = "relative_position",
+}
+
 export type ServerVersion = {
 	major: number,
 	minor: number,
 	raw: string,
 	supports_auto_merge: boolean,
 }
+
+export type AuthorizationFailure = "authorization-failed"
+export type ReadCallback = (any?, string?, AuthorizationFailure?) -> ()
+
+export type ProjectIdentity = {
+	id: number,
+	full_path: string,
+	ref: string | number,
+	default_branch: string?,
+}
+
+type ProjectRef = string | number | ProjectIdentity
 
 export type RequestOpts = {
 	query: { [string]: any }?,
@@ -24,14 +53,39 @@ export type RequestOpts = {
 	timeout_ms: number?,
 	allow_401_retry: boolean?,
 	stream_tail_bytes: number?,
+	keep_going: (() -> boolean)?,
+	bound_project: ProjectIdentity?,
 }
 
 export type Meta = {
 	status: number,
 	headers: { [string]: string },
+	api_origin: string,
 }
 
 local version_cache: { [string]: ServerVersion } = {}
+local JSON_ARRAY_TAG = getmetatable(tern.json.array({}))
+
+-- Tern tags decoded arrays, including empty ones; an empty JSON object
+-- must not be interpreted as a successful empty evidence page.
+function M.is_record_array(data: any, limit: number): boolean
+	if type(data) ~= "table" or getmetatable(data) ~= JSON_ARRAY_TAG then
+		return false
+	end
+	local length = #data
+	if length > limit then
+		return false
+	end
+	local count = 0
+	for index, record in data do
+		if type(index) ~= "number" or index < 1 or index > length or index % 1 ~= 0
+			or type(record) ~= "table" or getmetatable(record) == JSON_ARRAY_TAG then
+			return false
+		end
+		count += 1
+	end
+	return count == length
+end
 
 local function copy_array(src: any): { any }
 	local out = {}
@@ -161,28 +215,55 @@ function M.request(
 	method: string,
 	api_path: string,
 	opts: RequestOpts?,
-	cb: (any?, Meta?, string?, number?) -> ()
+	cb: (any?, Meta?, string?, number?, AuthorizationFailure?) -> ()
 )
 	local o: RequestOpts = opts or {}
 	local called = false
-	local function done(data: any?, meta: Meta?, err: string?, status: number?)
+	local function done(data: any?, meta: Meta?, err: string?, status: number?, failure: AuthorizationFailure?)
 		if called then
 			return
 		end
 		called = true
-		cb(data, meta, err, status)
+		cb(data, meta, err, status, failure)
 	end
 
-	local profile, perr = auth.get_profile(host)
+	local function stopped(): boolean
+		if o.keep_going ~= nil and not o.keep_going() then
+			done(nil, nil, "cancelled-or-deadline", 0)
+			return true
+		end
+		return false
+	end
+	if stopped() then
+		return
+	end
+	local bound_project = o.bound_project
+	local profile, perr
+	if bound_project ~= nil then
+		profile, perr = M.profile_for_project(host, bound_project)
+	else
+		profile, perr = auth.get_profile(host)
+	end
 	if profile == nil then
-		done(nil, nil, perr, 0)
+		done(nil, nil, perr, 0, "authorization-failed")
 		return
 	end
 
 	local pin_err = check_pin_for_api_path(api_path)
 	if pin_err ~= nil then
-		done(nil, nil, pin_err, 0)
+		done(nil, nil, pin_err, 0, "authorization-failed")
 		return
+	end
+
+	local function authorized(): boolean
+		if bound_project ~= nil then
+			local current, err = M.profile_for_project(host, bound_project)
+			if current == nil then
+				done(nil, nil, err, 0, "authorization-failed")
+				return false
+			end
+		end
+		return true
 	end
 
 	local upper_method = string.upper(method)
@@ -200,6 +281,9 @@ function M.request(
 	end
 
 	local function execute(tok_info: auth.TokenInfo, is_retry: boolean)
+		if stopped() or not authorized() then
+			return
+		end
 		local headers: { [string]: string } = {
 			Authorization = "Bearer " .. tok_info.token,
 			Accept = if o.raw_text then "text/plain" else "application/json",
@@ -258,6 +342,9 @@ function M.request(
 		end
 
 		local ok_fetch, ferr = pcall(tern.fetch, full_url, fetch_opts, function(r)
+			if not authorized() or (r.status ~= 401 and stopped()) then
+				return
+			end
 			if r.error ~= nil or r.status == 0 then
 				local msg = if r.timed_out then "Request timed out." else tostring(r.error or "Network error")
 				done(nil, nil, msg, 0)
@@ -267,17 +354,25 @@ function M.request(
 			local meta: Meta = {
 				status = r.status,
 				headers = r.headers or {},
+				api_origin = profile.api_origin,
 			}
 
-			if r.status == 401 and not is_retry then
+			if r.status == 401 then
+				local function reject()
+					local msg = extract_error_message(r.body, r.status)
+					done(nil, meta, "Authentication failed (401): " .. msg, 401, "authorization-failed")
+				end
+				if is_retry or (o.keep_going ~= nil and not o.keep_going()) then
+					reject()
+					return
+				end
 				auth.invalidate_if_gen(profile.host, tok_info.gen)
 				auth.resolve_token(profile.host, true, function(new_tok, _terr)
 					local can_replay = (upper_method == "GET" or o.allow_401_retry == true)
 					if can_replay and new_tok ~= nil and new_tok.token ~= tok_info.token then
 						execute(new_tok, true)
 					else
-						local msg = extract_error_message(r.body, r.status)
-						done(nil, meta, "Authentication failed (401): " .. msg, 401)
+						reject()
 					end
 				end)
 				return
@@ -325,7 +420,7 @@ function M.request(
 
 	auth.resolve_token(profile.host, false, function(tok_info, terr)
 		if tok_info == nil then
-			done(nil, nil, terr or "Authentication unavailable.", 0)
+			done(nil, nil, terr or "Authentication unavailable.", 0, "authorization-failed")
 			return
 		end
 		execute(tok_info, false)
@@ -388,6 +483,20 @@ function M.list_mrs(
 		scope: string?,
 		username: string?,
 		search: string?,
+		labels: string?,
+		not_labels: string?,
+		author_username: string?,
+		not_author_username: string?,
+		assignee_username: string?,
+		not_assignee_username: string?,
+		reviewer_username: string?,
+		not_reviewer_username: string?,
+		milestone: string?,
+		not_milestone: string?,
+		source_branch: string?,
+		target_branch: string?,
+		draft: boolean?,
+		wip: boolean?,
 		order_by: string?,
 		sort: string?,
 		page: number?,
@@ -421,8 +530,10 @@ function M.list_mrs(
 		per_page = params.per_page or 25,
 	}
 
+	local explicit_reviewer = (type(params.reviewer_username) == "string" and params.reviewer_username ~= "")
+		or (type(params.not_reviewer_username) == "string" and params.not_reviewer_username ~= "")
 	local scope = params.scope or "all"
-	if scope == "review_requested" then
+	if scope == "review_requested" and not explicit_reviewer then
 		if type(params.username) ~= "string" or params.username == "" then
 			cb(nil, "Waiting for current user profile before filtering review requests.")
 			return
@@ -430,11 +541,55 @@ function M.list_mrs(
 		q.scope = "all"
 		q.reviewer_username = params.username
 	else
-		q.scope = scope
+		q.scope = if scope == "review_requested" then "all" else scope
 	end
 
 	if type(params.search) == "string" and params.search ~= "" then
 		q.search = params.search
+	end
+	if type(params.labels) == "string" and params.labels ~= "" then
+		q.labels = params.labels
+	end
+	if type(params.not_labels) == "string" and params.not_labels ~= "" then
+		q["not[labels]"] = params.not_labels
+	end
+	if type(params.author_username) == "string" and params.author_username ~= "" then
+		q.author_username = params.author_username
+	end
+	if type(params.not_author_username) == "string" and params.not_author_username ~= "" then
+		q["not[author_username]"] = params.not_author_username
+	end
+	-- GitLab documents the positive assignee filter as the array form
+	-- assignee_username[] and the negated filter as not[assignee_username].
+	if type(params.assignee_username) == "string" and params.assignee_username ~= "" then
+		q["assignee_username[]"] = params.assignee_username
+	end
+	if type(params.not_assignee_username) == "string" and params.not_assignee_username ~= "" then
+		q["not[assignee_username]"] = params.not_assignee_username
+	end
+	if type(params.reviewer_username) == "string" and params.reviewer_username ~= "" then
+		q.reviewer_username = params.reviewer_username
+	end
+	if type(params.not_reviewer_username) == "string" and params.not_reviewer_username ~= "" then
+		q["not[reviewer_username]"] = params.not_reviewer_username
+	end
+	if type(params.milestone) == "string" and params.milestone ~= "" then
+		q.milestone = params.milestone
+	end
+	if type(params.not_milestone) == "string" and params.not_milestone ~= "" then
+		q["not[milestone]"] = params.not_milestone
+	end
+	if type(params.source_branch) == "string" and params.source_branch ~= "" then
+		q.source_branch = params.source_branch
+	end
+	if type(params.target_branch) == "string" and params.target_branch ~= "" then
+		q.target_branch = params.target_branch
+	end
+	if params.draft ~= nil then
+		q.draft = if params.draft then "true" else "false"
+	end
+	if params.wip ~= nil then
+		q.wip = if params.wip then "yes" else "no"
 	end
 
 	local order_by = params.order_by or "updated"
@@ -467,6 +622,100 @@ function M.get_mr(host: string, project_ref: string | number, iid: number, cb: (
 	M.request(host, "GET", path, { query = { include_rebase_in_progress = true } }, function(data, _meta, err)
 		cb(data, err)
 	end)
+end
+
+function M.get_project(host: string, project_ref: string | number, cb: ReadCallback, keep_going: (() -> boolean)?)
+	M.request(host, "GET", "/projects/" .. project_segment(project_ref),
+		if keep_going then { keep_going = keep_going } else nil, function(data, _meta, err, _status, failure)
+		cb(data, err, failure)
+	end)
+end
+
+local PROJECT_BINDING_ERROR = "Blocked project identity (TERN_GLAB_PIN_PROJECT / TERN_GLAB_PIN_PROJECT_ID)."
+local bound_projects: { [ProjectIdentity]: { host: string, api_origin: string } } = setmetatable({}, { __mode = "k" })
+
+local function valid_project_path(path: any): boolean
+	if type(path) ~= "string" or not string.match(path, "^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+$")
+		or string.sub(path, -1) == "/" or string.find(path, "//", 1, true) then
+		return false
+	end
+	for segment in string.gmatch(path, "[^/]+") do
+		if segment == "." or segment == ".." then
+			return false
+		end
+	end
+	return true
+end
+
+local function valid_project_id(id: any): boolean
+	return type(id) == "number" and id > 0 and id <= 9007199254740991 and id % 1 == 0
+end
+
+-- Resolve the pair on the trusted REST origin. A path-only pin must use
+-- the allowed path as its REST ref, even when the expected ID is known.
+-- The frozen record is useful to every read in one launch; matching fields
+-- alone are not a capability to skip this lookup.
+function M.resolve_project_identity(
+	host: string,
+	full_path: string?,
+	project_id: number?,
+	cb: (ProjectIdentity?, string?, AuthorizationFailure?) -> (),
+	keep_going: (() -> boolean)?
+)
+	if (full_path ~= nil and not valid_project_path(full_path)) or (project_id ~= nil and not valid_project_id(project_id))
+		or (full_path == nil and project_id == nil) then
+		cb(nil, "project-identity-invalid")
+		return
+	end
+	local pin_path, pin_id = auth.pin_project(), auth.pin_project_id()
+	if not auth.is_project_allowed(full_path or pin_path, project_id or pin_id) then
+		cb(nil, PROJECT_BINDING_ERROR, "authorization-failed")
+		return
+	end
+	local profile, profile_err = auth.get_profile(host)
+	if profile == nil then
+		cb(nil, profile_err, "authorization-failed")
+		return
+	end
+	local ref = if pin_path ~= nil and pin_id == nil then (full_path or pin_path) else (project_id or pin_id or full_path)
+	M.get_project(host, ref :: string | number, function(data, err, failure)
+		if err ~= nil then
+			cb(nil, err, failure)
+			return
+		end
+		if type(data) ~= "table" or not valid_project_id(data.id) or not valid_project_path(data.path_with_namespace)
+			or (project_id ~= nil and data.id ~= project_id)
+			or (full_path ~= nil and string.lower(data.path_with_namespace) ~= string.lower(full_path))
+			or not auth.is_project_allowed(data.path_with_namespace, data.id) then
+			cb(nil, PROJECT_BINDING_ERROR, "authorization-failed")
+			return
+		end
+		local identity: ProjectIdentity = table.freeze({
+			id = data.id,
+			full_path = data.path_with_namespace,
+			ref = ref :: string | number,
+			default_branch = if type(data.default_branch) == "string" and data.default_branch ~= "" then data.default_branch else nil,
+		})
+		bound_projects[identity] = { host = profile.host, api_origin = profile.api_origin }
+		cb(identity, nil)
+	end, keep_going)
+end
+
+function M.profile_for_project(host: string, identity: any): (auth.TrustedProfile?, string?)
+	local bound = if type(identity) == "table" then bound_projects[identity] else nil
+	if bound == nil then
+		return nil, PROJECT_BINDING_ERROR
+	end
+	local profile, err = auth.get_profile(host)
+	if profile == nil then
+		return nil, err
+	end
+	if bound.host ~= profile.host or bound.api_origin ~= profile.api_origin
+		or not auth.is_project_allowed(identity.full_path, identity.id)
+		or check_pin_for_api_path("/projects/" .. project_segment(identity.ref)) ~= nil then
+		return nil, PROJECT_BINDING_ERROR
+	end
+	return profile, nil
 end
 
 function M.can_skip_pipeline(host: string, project_ref: string | number, cb: (boolean) -> ())
@@ -943,6 +1192,8 @@ function M.list_issues(
 		state: string?,
 		scope: string?,
 		search: string?,
+		labels: string?,
+		not_labels: string?,
 		order_by: string?,
 		sort: string?,
 		page: number?,
@@ -979,9 +1230,15 @@ function M.list_issues(
 	if type(params.search) == "string" and params.search ~= "" then
 		q.search = params.search
 	end
-	local order_by = params.order_by or "updated"
-	q.order_by = if order_by == "updated" then "updated_at" else order_by
-	q.sort = params.sort or "desc"
+	if type(params.labels) == "string" and params.labels ~= "" then
+		q.labels = params.labels
+	end
+	if type(params.not_labels) == "string" and params.not_labels ~= "" then
+		q["not[labels]"] = params.not_labels
+	end
+	local raw_order = params.order_by or "updated"
+	q.order_by = ALLOWED_ORDER_BY[raw_order] or "updated_at"
+	q.sort = if params.sort == "asc" then "asc" else "desc"
 
 	M.request(host, "GET", api_path, { query = q }, function(data, meta, err)
 		if err ~= nil then
@@ -1000,10 +1257,79 @@ function M.list_issues(
 	end)
 end
 
-function M.get_issue(host: string, project_ref: string | number, iid: number, cb: (any?, string?) -> ())
-	local path = "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid)
-	M.request(host, "GET", path, nil, function(data, _meta, err)
-		cb(data, err)
+function M.list_labels(
+	host: string,
+	context: { kind: string, path: string?, project_id: number? },
+	cb: (any?, string?) -> ()
+)
+	local api_path: string
+	if context.kind == "project" then
+		if type(context.project_id) == "number" then
+			api_path = "/projects/" .. tostring(context.project_id) .. "/labels"
+		elseif type(context.path) == "string" and context.path ~= "" then
+			api_path = "/projects/" .. url.encode_component(context.path) .. "/labels"
+		else
+			cb({}, nil)
+			return
+		end
+	elseif context.kind == "group" then
+		if type(context.path) ~= "string" or context.path == "" then
+			cb({}, nil)
+			return
+		end
+		api_path = "/groups/" .. url.encode_component(context.path) .. "/labels"
+	else
+		-- GitLab has no non-admin global /labels endpoint.
+		cb({}, nil)
+		return
+	end
+
+	local names: { string } = {}
+	local function fetch_page(page: number)
+		M.request(host, "GET", api_path, { query = { per_page = 100, page = page } }, function(data, meta, err)
+			if err ~= nil then
+				cb(nil, err)
+				return
+			end
+			if type(data) == "table" then
+				for i = 1, #data do
+					local item = data[i]
+					if type(item) == "table" and type(item.name) == "string" and item.name ~= "" then
+						table.insert(names, item.name)
+					end
+				end
+			end
+			local next_page = parse_opt_int(if meta ~= nil then meta.headers else nil, "x-next-page")
+			if next_page ~= nil and next_page > page and page < MAX_PAGINATION_PAGES then
+				fetch_page(next_page)
+			else
+				cb(names, nil)
+			end
+		end)
+	end
+
+	fetch_page(1)
+end
+
+local function scoped_issue_path(project_ref: ProjectRef, iid: number): (string?, ProjectIdentity?)
+	if type(project_ref) == "table" then
+		if bound_projects[project_ref] == nil then
+			return nil, nil
+		end
+		return "/projects/" .. project_segment(project_ref.ref) .. "/issues/" .. tostring(iid), project_ref
+	end
+	return "/projects/" .. project_segment(project_ref) .. "/issues/" .. tostring(iid), nil
+end
+
+function M.get_issue(host: string, project_ref: ProjectRef, iid: number, cb: ReadCallback, keep_going: (() -> boolean)?)
+	local path, project = scoped_issue_path(project_ref, iid)
+	if path == nil then
+		cb(nil, PROJECT_BINDING_ERROR, "authorization-failed")
+		return
+	end
+	local opts = if keep_going or project then { keep_going = keep_going, bound_project = project } else nil
+	M.request(host, "GET", path, opts, function(data, _meta, err, _status, failure)
+		cb(data, err, failure)
 	end)
 end
 
@@ -1077,6 +1403,180 @@ function M.create_issue_discussion(
 	M.request(host, "POST", path, { body = { body = body_text } }, function(data, _meta, err)
 		cb(data, err)
 	end)
+end
+
+local function page_number(raw: string?): number?
+	local n = if raw ~= nil and string.match(raw, "^%d+$") then tonumber(raw) else nil
+	return if n ~= nil and n <= 9007199254740991 then n else nil
+end
+
+local function link_page(href: string, origin: string, route: string): number?
+	local target, query = string.match(href, "^([^?#]+)%?([^#]+)$")
+	if target == nil or query == nil
+		or (string.lower(target) ~= string.lower(route) and string.lower(target) ~= string.lower(origin .. route)) then
+		return nil
+	end
+	local page = nil
+	for _, param in string.split(query, "&") do
+		local name, value = string.match(param, "^([^=]+)=(.+)$")
+		if name == nil then
+			return nil
+		elseif name == "page" then
+			if page ~= nil then
+				return nil
+			end
+			page = page_number(value)
+			if page == nil or page < 1 then
+				return nil
+			end
+		end
+	end
+	return page
+end
+
+-- Use only validated offsets from Link; never follow the supplied URL.
+-- A last link is evidence of unread pages, not permission to skip to it.
+local function link_scan_pages(raw: string, origin: string, route: string): (number?, number?, boolean)
+	if #raw > 8192 then
+		return nil, nil, false
+	end
+	local next_page, last_page = nil, nil
+	for _, link in string.split(raw, ",") do
+		local href, rel = string.match(link, '^%s*<([^<>%s]+)>%s*;%s*rel%s*=%s*"([%a]+)"%s*$')
+		if href == nil then
+			href, rel = string.match(link, "^%s*<([^<>%s]+)>%s*;%s*rel%s*=%s*([%a]+)%s*$")
+		end
+		if href == nil or rel == nil then
+			return nil, nil, false
+		end
+		rel = string.lower(rel)
+		if rel == "next" or rel == "last" then
+			local page = link_page(href, origin, route)
+			if page == nil or (if rel == "next" then next_page ~= nil else last_page ~= nil) then
+				return nil, nil, false
+			end
+			if rel == "next" then
+				next_page = page
+			else
+				last_page = page
+			end
+		end
+	end
+	return next_page, last_page, true
+end
+
+local function next_scan_page(
+	headers: { [string]: string },
+	origin: string,
+	route: string,
+	page: number,
+	record_count: number,
+	previous_last: number?
+): (number?, number?, boolean)
+	local reported = headers["x-page"]
+	if reported ~= nil and page_number(reported) ~= page then
+		return nil, nil, false
+	end
+	local header = headers["x-next-page"]
+	local next_page = nil
+	if header ~= nil and header ~= "" then
+		next_page = page_number(header)
+		if next_page ~= page + 1 then
+			return nil, nil, false
+		end
+	end
+
+	local link, link_last = headers.link, nil
+	if link ~= nil and link ~= "" then
+		local next_link, last_link, valid = link_scan_pages(link, origin, route)
+		if not valid or (next_link ~= nil and next_link ~= page + 1) or (header ~= nil and next_page ~= next_link) then
+			return nil, nil, false
+		end
+		next_page, link_last = next_link, last_link
+	end
+
+	local raw_total = headers["x-total-pages"]
+	local total = page_number(raw_total)
+	if raw_total ~= nil and (total == nil or (link_last ~= nil and link_last ~= total)) then
+		return nil, nil, false
+	end
+	local last_page = total or link_last or previous_last
+	if last_page ~= nil then
+		if (previous_last ~= nil and last_page < previous_last) or (last_page > page) ~= (next_page ~= nil)
+			or (last_page < page and not (last_page == 0 and page == 1 and record_count == 0)) then
+			return nil, nil, false
+		end
+	end
+	return next_page, last_page, true
+end
+
+local function fetch_typed_scan(
+	host: string,
+	project_ref: ProjectRef,
+	iid: number,
+	relation: string,
+	cb: ReadCallback,
+	keep_going: (() -> boolean)?
+)
+	local path, project = scoped_issue_path(project_ref, iid)
+	if path == nil then
+		cb(nil, PROJECT_BINDING_ERROR, "authorization-failed")
+		return
+	end
+	local api_path = path .. "/" .. relation
+	local acc: { any } = {}
+	local route = "/api/v4" .. api_path
+	local function fetch_page(page: number, previous_last: number?)
+		M.request(host, "GET", api_path, {
+			query = { per_page = 100, page = page }, keep_going = keep_going, bound_project = project,
+		}, function(data, meta, err, _status, failure)
+			if err ~= nil or failure ~= nil then
+				cb(nil, err, failure)
+				return
+			end
+			if meta == nil or not M.is_record_array(data, 100) then
+				cb(nil, "malformed-page")
+				return
+			end
+			local next_page, last_page, valid = next_scan_page(meta.headers, meta.api_origin, route, page, #data, previous_last)
+			if not valid or (#data == 0 and (page > 1 or next_page ~= nil)) then
+				cb(nil, "malformed-pagination")
+				return
+			end
+			for _, record in data do
+				table.insert(acc, record)
+			end
+			if next_page == nil or page == MAX_PAGINATION_PAGES then
+				cb({ complete = next_page == nil, exhausted = next_page ~= nil, items = acc }, nil)
+			else
+				fetch_page(next_page, last_page)
+			end
+		end)
+	end
+	fetch_page(1)
+end
+
+function M.closed_by(host: string, project_ref: ProjectRef, iid: number, cb: ReadCallback, keep_going: (() -> boolean)?)
+	fetch_typed_scan(host, project_ref, iid, "closed_by", cb, keep_going)
+end
+
+function M.related_merge_requests(host: string, project_ref: ProjectRef, iid: number, cb: ReadCallback, keep_going: (() -> boolean)?)
+	fetch_typed_scan(host, project_ref, iid, "related_merge_requests", cb, keep_going)
+end
+
+-- GraphQL-only: the only documented related-branches surface is the fixed
+-- namespace/fullPath workItem query (with legacy widgets capability
+-- fallback); there is no documented REST related_branches route.
+function M.related_branches(
+	host: string,
+	project_ref: ProjectRef,
+	iid: number,
+	cb: ReadCallback,
+	keep_going: (() -> boolean)?,
+	issue_id: number?
+)
+	local graphql = require("./graphql")
+	graphql.related_branches(host, project_ref, iid, cb, keep_going, issue_id)
 end
 
 function M.reply_issue_discussion(

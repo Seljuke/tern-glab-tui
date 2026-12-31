@@ -2,6 +2,7 @@
 -- Trusted host profiles, glab credential lookup (host-VM RAM cache only), git repo detection, and pin guard.
 
 local url = require("./url")
+local git_argv = require("./git_argv")
 
 local M = {}
 
@@ -417,6 +418,20 @@ local function deliver_in_flight(host: string, info: TokenInfo?, err: string?)
 	end
 end
 
+-- The glab binary that works on this machine, discovered the same way the
+-- token lookup discovers it: first candidate that runs. nil when none does.
+function M.glab_bin(): string?
+	for _, bin in GLAB_BINS do
+		local ok = pcall(function()
+			tern.process.run({ bin, "--version" }, { timeout_ms = 2000 }, function() end)
+		end)
+		if ok then
+			return bin
+		end
+	end
+	return nil
+end
+
 local function spawn_glab_token(host: string, bin_idx: number)
 	local bin = GLAB_BINS[bin_idx]
 	if bin == nil then
@@ -529,6 +544,10 @@ function M.resolve_token(host: string, force_refresh: boolean, cb: (TokenInfo?, 
 	spawn_glab_token(h, 1)
 end
 
+-- Configured origin URL only (first fetch URL). Never `remote get-url` /
+-- `remote -v` (insteadOf rewrites) and never bare `--get` (returns the
+-- *last* multi-value URL). Local repo config, NUL-delimited --get-all,
+-- first value only.
 local function spawn_git_remote(cwd: string, bin_idx: number, cb: (url.GitRemote?) -> ())
 	local bin = GIT_BINS[bin_idx]
 	if bin == nil then
@@ -537,7 +556,7 @@ local function spawn_git_remote(cwd: string, bin_idx: number, cb: (url.GitRemote
 	end
 	local ok = pcall(function()
 		tern.process.run(
-			{ bin, "-C", cwd, "remote", "get-url", "origin" },
+			git_argv.argv(bin, { "-C", cwd, "config", "--local", "--includes", "--null", "--get-all", "remote.origin.url" }),
 			{
 				cwd = tern.plugin.data,
 				timeout_ms = 2000,
@@ -548,7 +567,19 @@ local function spawn_git_remote(cwd: string, bin_idx: number, cb: (url.GitRemote
 					cb(nil)
 					return
 				end
-				local parsed = url.parse_git_remote(r.stdout)
+				local raw = r.stdout
+				if type(raw) ~= "string" or raw == "" then
+					cb(nil)
+					return
+				end
+				-- First NUL-delimited value only (git --null terminates each).
+				local nul = string.find(raw, "\0", 1, true)
+				local first = if nul ~= nil then string.sub(raw, 1, nul - 1) else raw
+				if first == "" or string.find(first, "[\r\n]", 1) ~= nil then
+					cb(nil)
+					return
+				end
+				local parsed = url.parse_git_remote(first)
 				if parsed == nil then
 					cb(nil)
 					return

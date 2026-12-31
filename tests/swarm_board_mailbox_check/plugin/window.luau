@@ -1,0 +1,2 @@
+--!strict
+-- No window routes for mailbox check.

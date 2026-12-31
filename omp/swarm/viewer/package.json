@@ -1,0 +1,13 @@
+{
+  "name": "tern-glab-goal-viewer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "\"${BUN_BIN:-$npm_execpath}\" ./build.ts"
+  },
+  "dependencies": {
+    "@xyflow/react": "12.10.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  }
+}

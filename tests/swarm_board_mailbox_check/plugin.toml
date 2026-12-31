@@ -1,0 +1,11 @@
+schema = 1
+id = "swarm-board-mailbox-check"
+name = "SwarmBoardMailboxCheck"
+version = "0.0.1"
+host = "plugin/host.luau"
+window = "plugin/window.luau"
+
+[[blocks]]
+id = "check"
+title = "SwarmBoardMailboxCheck"
+icon = "sparkle"
