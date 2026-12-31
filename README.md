@@ -1,33 +1,69 @@
 # tern-glab-tui
 
-Um painel GitLab nativo do Tern: navegue, revise e gerencie merge requests, pipelines e issues sem sair do terminal, e abra o agente padrão do Tern direto de uma issue ou de um MR.
+A native [Tern](https://stencil.so/tern) terminal plugin for browsing, reviewing, and managing GitLab merge requests, CI pipelines, and issues (both `gitlab.com` and self-hosted GitLab instances) with mouse and keyboard controls, plus agent workflows and Swarm orchestration for issues, MR reviews, and standalone omp chats.
 
-![Swarm no Tern: o orquestrador recebe o parecer do juiz enquanto as outras frentes continuam trabalhando.](docs/images/swarm-goal-flow.webp)
+![GitLab merge request in Tern with a side-by-side diff and an unresolved review thread](screenshots/merge-request-diff.png)
 
-[Como acompanhar o Swarm](#swarm) · [Painel de uma issue e agente na worktree](docs/images/tern-glab-plugin.png)
+<details>
+<summary>More screenshots: merge requests and pipeline jobs</summary>
 
-## Exemplo
+![Open merge requests with filters, branches, and pipeline status](screenshots/merge-requests.png)
 
-1. Abra o bloco GitLab (`Alt+Shift+Cmd+G`). A lista de MRs detecta o repositório a partir do `origin` do pane atual.
-2. Selecione uma issue e pressione `t`: o plugin prepara (ou reutiliza) a worktree `…/issue-<iid>` e abre o agente com `Work on <url> ` digitado, **sem enviar**. Worktree nova nasce em `issue/<iid>`; se a pasta já existir como worktree deste checkout, ela é reutilizada na branch em que estiver.
-3. Ou `Shift+T` / **Work with agent**: com `omp`, escolhe modo de execução e modelo; o prompt pode pedir `skill://…` no topo. A pasta da worktree continua `issue-<iid>`; a branch de uma worktree **nova** pode ser um slug do prep (ex. `fix/login-timeout`) ou `issue/<iid>`.
-4. Em um MR, `Shift+T` / **Review with agent** revisa o head (`refs/merge-requests/<iid>/head`) sem worktree de issue nem troca de branch; mesmo fluxo de modo, modelo e skills (sem nomear branch).
+![GitLab pipeline with a manual staging deployment and a successful smoke test](screenshots/pipeline.png)
 
-## Início rápido
+All screenshots use the local mock GitLab server from the [end-to-end tests](#development--testing).
 
-### Pré-requisitos
+</details>
 
-- **Tern** 0.9.51 ou mais recente.
-- **`glab` CLI** autenticado no seu GitLab (veja [Autenticação](#autenticação)).
-- **Git** disponível no host para detectar repositórios, buscar referências e preparar os checkouts dos agentes.
-- Para usar `t` e `Shift+T`, um agente padrão configurado nas opções de agentes do Tern.
-- Para **Swarm**, omp ≥ 19.8.14 e Tern ≥ 1.0.4. Os comandos dos workers requerem Linux com `/usr/bin/bwrap` (Bubblewrap) e namespaces de usuário habilitados. O [fluxo interativo](#swarm) usa o navegador integrado do Tern no desktop Linux local e requer `/usr/bin/node` com suporte às permissões descritas abaixo.
+## Features
 
-### Instalar
+- **Native Tern UI (`font = "sans"`):** Full-pane drilldown layout from MR List to MR Detail without an embedded browser or external TUI binary.
+- **MR List:** Auto-detects the current repository from your pane's Git `origin` remote, with state filters (`Open`, `Merged`, `Closed`, `All`), scope filters (`Everyone`, `Reviewing`, `Assigned`, `Created`), live search (`/`), label include/exclude filters (`l`, prefix `:not` to exclude), structured filters (`f`: author, assignee, reviewer, milestone, source/target branch, and Draft/Ready), Author/Assignee/Reviewers/Labels/Branch/Status/Notes/Updated columns, column sorting, pagination, and a repository/group switcher (`g`).
+- **MR Detail:**
+  - **Overview:** Approval status, reviewers/assignees, merge status, head pipeline, safe Markdown rendering (`run = false` on code blocks and remote images neutralized into links), discussions with system-note/unresolved filters, replies, and thread resolve/reopen.
+  - **Changes:** Resizable file-tree split view (automatically collapses to stacked layout on narrow panes), Tern's native syntax-highlighted `diff` widget (`Auto` / `Unified` / `Split`, line wrap toggle, all-files mode), and a diff-version-pinned inline comment drawer with searchable line picker.
+  - **Commits:** Selectable commit table with full commit message view and SHA copy.
+  - **Pipelines:** Pipeline selector (including fork-project pipelines), per-job Retry/Cancel actions, and a bottom ANSI job log drawer that streams large logs into a bounded 512 KiB tail.
+  - **Rebase:** When GitLab requires a conflict-free rebase for a fast-forward merge, select **Rebase** or, if project settings allow skipping CI, **Rebase without pipeline**. The pane tracks progress and refreshes the MR when GitLab finishes.
+- **MR Actions:** Approve/unapprove, comment, reply, resolve/unresolve threads, inline diff comments, Draft/Ready toggle, Close/Reopen confirmation, and Merge with SHA pinning, squash, delete source branch, and version-aware auto-merge (`auto_merge` on GitLab `>= 17.11`, `merge_when_pipeline_succeeds` on older versions).
+- **Issues:** List and detail views with state filters (`Open`, `Closed`, `All`), scope filters (`Everyone`, `Assigned`, `Created`), live search (`/`), label include/exclude picker (`l`, `:not`), Assignee/Labels/Status columns, sortable Title/Project/Status/Updated columns, pagination, multi-issue marks (`Space`, `a`), and issue creation (`n`). Detail shows summary, safe Markdown description, comments, system-note toggle, and Close/Reopen confirmation.
+- **Pipelines:** Repository-level Pipelines list and detail with status filters (`All`, `Running`, `Passed`, `Failed`, `Manual`), source filter, ref filter (`/`), pagination, Run Pipeline (`n`), per-job Play/Retry/Cancel actions, and a streaming ANSI job log drawer bounded to a 512 KiB tail.
+- **Agent Workflows:** `t` opens the configured default agent with an unsent draft (`Work on <url> ` for issues, `Review <url> ` for MRs); `Shift+T` launches Work/Review with an execution-mode picker (`Default`, `Vibe`, `Orchestrate`, `Ultrathink`, `Swarm`) and an omp model picker (catalog search, OpenRouter paid-pricing filter, highest advertised reasoning effort per model). Issue launches prepare or reuse `<checkout>.worktrees/issue-<iid>` (new branch from `@smol` prep slug or `issue/<iid>`); omp runs local `@smol` prep for skills/branch and project notes; a host-animated ASCII loading block holds the agent's place until the one-shot handoff starts it. Non-omp agents skip mode, model, and skills.
+- **Swarm:** Single-issue, multi-issue (2–24 marked issues), and MR-review Swarm runs orchestrated by the bundled omp extension (`omp/swarm/`), with a read-only React Flow viewer docked beside the CLI (offline bundle, single-use loopback authorization, `/usr/bin/node` with `--permission`/`--allow-net`/`--allow-fs-read`). The lead plans with `swarm_plan`, workers run isolated in worktrees under Bubblewrap, a judge advises and the lead decides (`swarm_decide` redo/accept), and final review uses `swarm_finalize`; multi-issue runs may advance a verified board transition. The same extension provides standalone `/swarm` chat mode in ordinary omp chats (`omp plugin link ./omp/swarm`), including temporary multi-repository workspaces and optional viewer docking.
+- **Managed Checkouts:** Agent work can reuse a known checkout or clone into `~/.tern-glab/managed/<id>/{repo,repo.worktrees}` with per-unit leases and publication records. Idle cleanup removes a verified unit only after more than 48 hours of inactivity with clean trees, complete history proof, and no open or pending session; interruptions fence the unit and require manual recovery.
+- **Panel Publication & Skill:** Each open GitLab pane publishes its current list or item and state/scope filters (no tokens, titles, bodies, working directory, or free-text search) to `kv.json`. The bundled `gitlab-panel` skill lets agents read the open panel.
+- **Clickable GitLab Links:** Clicking any GitLab MR, Issue, Pipeline, or Job link (`/-/merge_requests/<iid>`, `/-/issues/<iid>`, `/-/pipelines/<id>`, `/-/jobs/<id>`, and legacy forms) inside Tern opens it directly in a new **GitLab** block beside that pane. Hold **Shift** when clicking to open in the default browser instead.
+- **Remote-Host Friendly:** All GitLab API requests (`tern.fetch`), `git` remote lookups, `glab` credential lookups, agent prep/model/worktree/notes, and checkout search run strictly on the **host daemon**. In remote Tern sessions, your remote machine's network and `glab` auth are used while native UI frames stream to your local Tern window.
 
-**Pacote pronto:** extraia o pacote, entre na pasta que contém `plugin.toml` e execute `tern plugin link .` e `tern plugin list`. O visualizador já vem compilado em `omp/swarm/viewer/dist`. Ao escolher **Swarm**, o plugin inicia o serviço local por conta própria, sem instalar dependências, buscar recursos externos ou exigir Bun. Isso vale para o visualizador, não para o acesso ao GitLab ou aos provedores de modelos.
+## Prerequisites
 
-**Código-fonte:** clone o branch `dev` e vincule o plugin. Para incluir o fluxo interativo, compile o visualizador na primeira instalação e depois de mudanças nele:
+1. **Tern** (`0.9.51` or newer).
+2. **`glab` CLI** authenticated for your GitLab host(s):
+   ```sh
+   glab auth login --hostname gitlab.example.com
+   ```
+   The plugin discovers configured HTTPS hosts from `glab`'s `config.yml` and resolves tokens on demand via `glab config get token --host <host>` into host-daemon memory only. Tokens are never written to plugin storage or logs, and unconfigured hosts are rejected without making network calls.
+3. **Git** on the host for repository detection, fetches, and agent checkouts/worktrees.
+4. **Agent setup** for `t` and `Shift+T`: a default agent configured in Tern's agent settings (an empty `agent_command` means `omp`).
+5. **Swarm** (optional): `omp` `>= 19.8.14` and Tern `>= 1.0.4`. Worker shell commands require Linux with `/usr/bin/bwrap` (Bubblewrap) and user namespaces enabled; the interactive React Flow viewer requires `/usr/bin/node` with `--permission`, `--allow-net`, and `--allow-fs-read` on a local Linux desktop.
+
+## Installation
+
+### Quick install
+
+```sh
+tern plugin install github.com/Seljuke/tern-glab-tui
+```
+
+You can also paste `github.com/Seljuke/tern-glab-tui` into **Settings › Plugins › Install…**. To update later:
+
+```sh
+tern plugin install github.com/Seljuke/tern-glab-tui --force
+```
+
+The Swarm viewer ships prebuilt in `omp/swarm/viewer/dist`, so choosing **Swarm** starts its local service without installing dependencies, fetching external assets, or requiring Bun.
+
+### Local development link
 
 ```sh
 git clone https://github.com/Seljuke/tern-glab-tui.git
@@ -36,292 +72,270 @@ tern plugin link ./tern-glab-tui
 tern plugin list
 ```
 
-Confirme em `tern plugin list` que `tern-glab-tui` aparece com status `ready` e sem problemas. O repositório e o ID usado nos comandos do Tern são `tern-glab-tui`. Para recarregar:
+The viewer build is only needed when working on the viewer source; the prebuilt `dist/` is already tracked in the repository. You should see:
 
-```sh
-tern plugin reload tern-glab-tui
-tern plugin list
+```text
+tern-glab-tui 0.3.1 GitLab — 1 blocks, 0 lenses, window  ready
 ```
 
-### Abrir
+Reload after editing with `tern plugin reload tern-glab-tui` and confirm `tern plugin list` reports `ready` with zero problems.
 
-- Paleta de comandos: **GitLab: Open**
-- Atalho: `Alt+Shift+Cmd+G`
+### Remote Tern sessions
 
-## O que faz
+- **Host only:** Installing on the remote host exposes **"New GitLab block"** in Command Palette for tabs connected to that host, running all GitLab traffic over the remote host's network.
+- **Host + local window:** Installing on your local Tern machine as well enables the `alt+shift+cmd+g` shortcut and clickable GitLab link routing in your local window (links clicked in a remote tab still open the block on that remote host).
 
-- **Merge requests:** lista com filtros de estado (`Open`, `Merged`, `Closed`, `All`) e de escopo, busca, ordenação e paginação; detalhe com as abas **Overview**, **Changes**, **Commits** e **Pipelines**, diff unificado ou lado a lado, comentários inline, aprovação, merge com confirmação de SHA, squash e rebase.
-- **Issues:** lista e detalhe com comentários e fechamento/reabertura.
-- **Pipelines:** lista e detalhe, com ações de Retry/Cancel por job e log do job em gaveta.
-- **Links clicáveis:** `Cmd+Click` (macOS) ou `Ctrl+Click` (Windows/Linux) em links de MR, issue, pipeline ou job abre o item em um novo bloco GitLab; `Shift+Click` abre no navegador.
-- **Agente:** `t` abre o agente padrão do Tern com um rascunho pronto; `Shift+T` envia um prompt completo (detalhes abaixo).
-- **Estado visível:** cada painel aberto publica em `kv.json` a lista ou o item em exibição e os filtros de estado e escopo, sem tokens, títulos, corpos, diretório de trabalho nem texto livre de busca. Em sessão instalada o arquivo fica em `plugin-data/tern-glab-tui/` sob o estado do Tern (`$XDG_STATE_HOME/tern` ou `$TERN_CONFIG_DIR`); em `tern serve`/`shot` com `plugins load` fica num diretório temporário exclusivo da execução (sob o `TMPDIR` isolado do processo). A leitura por agentes de terceiros ainda não foi verificada de ponta a ponta; veja [Skill do painel](#skill-do-painel).
+## Usage
 
-## Autenticação
+- Open via Command Palette: **GitLab: Open** or **New GitLab block**
+- Default shortcut: `Alt+Shift+Cmd+G`
+- `Cmd+Click` (macOS) or `Ctrl+Click` (Windows/Linux) any GitLab MR, Issue, Pipeline, or Job link in a Tern terminal, file, or chat pane to open it in a new GitLab block (`Shift+Click` opens in the browser instead).
+- Sections: `Tab` / `Shift+Tab` switch between **Merge Requests**, **Pipelines**, and **Issues**.
+- Agent workflows: `t` opens the default agent with an unsent draft (`Work on <url> ` for issues, `Review <url> ` for MRs); `Shift+T` runs Work/Review with mode and model pickers. With two or more marked issues, both `t` and `Shift+T` start a Swarm instead.
+- Swarm: choose **Swarm** as the execution mode, or mark 2–24 issues in the Issues list and choose **Swarm N issues**. The orchestrator runs in a new CLI tab with the React Flow viewer docked beside it on a local Linux desktop.
 
-Autentique o `glab` no host do GitLab:
+### Agent Workflows
 
-```sh
-glab auth login --hostname gitlab.example.com
-```
-
-O plugin descobre os hosts HTTPS configurados no `config.yml` do `glab` e resolve o token sob demanda, mantendo-o apenas na memória do host daemon. Tokens nunca são gravados no armazenamento do plugin nem nos logs, e hosts não configurados são recusados sem chamadas de rede. Se o painel mostrar `No configured glab host found`, rode o comando acima e tente de novo.
-
-## Atalhos
-
-| Tecla | Ação |
-| --- | --- |
-| `j` / `k` ou `↓` / `↑` | Mover a seleção |
-| `Enter` / `o` | Abrir a issue ou o MR selecionado |
-| `t` | Abrir no agente padrão, com rascunho não enviado (`Work on <url> ` em issues; `Review <url> ` em MRs). Com duas ou mais issues marcadas, inicia o Swarm |
-| `Shift+T` / `T` | Work/Review com agente (omp: modo + modelo; issue: worktree `issue-<iid>`). Com duas ou mais issues marcadas, inicia o Swarm |
-| `Space` | Na lista de issues: marcar ou desmarcar a linha e ir para a próxima |
-| `a` | Na lista de issues: marcar ou desmarcar todas as issues da página |
-| `r` | Atualizar a lista ou o detalhe |
-| `,` | Configurações (host, layout de diff, quebra de linha, notas de sistema, auto-refresh) |
-| `Esc` | Voltar à lista ou fechar a camada aberta. Na lista de issues, limpar a busca e depois as marcas |
-
-No detalhe do MR, `1`–`4` alternam entre **Overview**, **Changes**, **Commits** e **Pipelines**; `a` aprova ou remove a aprovação, `c` abre um comentário, `m` abre o diálogo de merge e `d` alterna Draft/Ready.
-
-Os botões **Open in agent** e **Work with agent** / **Review with agent** fazem a mesma coisa que `t` e `Shift+T`, respectivamente.
-
-## Agente, modo e modelo
-
-`t` e `Shift+T` usam o agente padrão do Tern (comando vazio = `omp`). O rascunho (`t`) **não** pede modo nem modelo.
-
-Com **omp**, **Work/Review** (`Shift+T`) pede, nesta ordem:
-
-1. **Modo de execução:** Default, Vibe, Orchestrate, Ultrathink ou **Swarm**. Default não muda o prompt; Vibe o prefixa com `/vibe `; Orchestrate e Ultrathink acrescentam a linha `orchestrate` ou `ultrathink`; o Swarm está descrito abaixo.
-2. **Modelo:** o seletor consulta os modelos de chat disponíveis no perfil do omp. Digite o nome do provedor ou do modelo para buscar no catálogo inteiro. Em catálogos grandes, você também pode navegar por provedor. Na OpenRouter, aparecem apenas modelos com preço pago confirmado. No Swarm, escolha primeiro o modelo do orquestrador e depois o dos workers.
-
-Ao escolher um modelo, o plugin solicita o maior esforço de raciocínio que o catálogo anuncia para ele. Cada escolha vale só para aquele lançamento. O omp ainda pode limitar o esforço dos workers pelo perfil e pelo esforço do agente pai. **Use default model** mantém a configuração do omp. Sem níveis anunciados, o plugin não inventa um nível. Se o modelo de worker não puder ser usado, o omp registra a substituição no log.
-
-`Esc` (ou dismiss) em qualquer dos dois cancela — nenhum agente abre. Sem catálogo, o seletor fica só com **Use default model** e avisa. Agentes que não são omp pulam modo, modelo e skills (e **não** podem escolher Swarm).
+- **Draft (`t`):** Opens the configured default agent and types `Work on <url> ` (issue) or `Review <url> ` (MR) into its input without sending. No mode, model, or skills pickers.
+- **Work / Review (`Shift+T`):** With `omp`, asks for an execution mode (`Default`, `Vibe`, `Orchestrate`, `Ultrathink`, `Swarm`) and then a model; Swarm asks for the orchestrator model and then the worker model. Type a provider or model name to search the whole catalog, or browse by provider. OpenRouter offers only models with confirmed paid pricing. A chosen model requests the highest reasoning effort the catalog advertises; **Use default model** keeps omp's configuration. `Esc` (or dismiss) cancels without opening an agent. Non-omp agents skip mode, model, and skills and cannot choose Swarm.
+- **Prep and notes:** With `omp`, the plugin lists installed skills (`omp skill list --json`, honoring the agent command's `--profile`) and a local non-interactive `omp -p --model @smol` call may pick up to four skill ids and an issue branch slug. Issue/MR title and description (only what the panel already holds, capped) reach that prep call on stdin, never the agent prompt. For Work, a second local `@smol` call generates project notes from bounded repository facts only. Work prompts start with `Before anything else, read and follow these skills: skill://…` when skills remain and include a generated `glab` CLI reference.
+- **Worktrees:** Issue Draft/Work uses `<checkout>.worktrees/issue-<iid>`. A new worktree starts from GitLab's default branch after `git fetch` (falling back to the existing remote-tracking ref with a notice in the prompt); a new branch uses a valid prep slug (`fix|feat|chore|docs|refactor` / slug) or `issue/<iid>`. A registered implementation worktree is reused on its current branch. MR review creates no worktree and uses the MR's actual base/head. In plugin Swarm mode only, new issue worktrees source from the project's verified remote `dev`.
+- **Loading block and handoff:** A **Preparing agent** block with a host-animated ASCII constellation holds the agent's place while prep, the worktree, and notes run; the agent replaces it after the animation reaches the final star. Closing or cancelling the block cancels the launch and opens no agent. The host stores a one-shot pending launch (300 s TTL) that the window takes for the originating pane.
 
 ### Swarm
 
-Escolha **Swarm** para acompanhar uma issue, um conjunto de issues ou uma revisão de MR em uma nova aba. O **orquestrador** trabalha na CLI à esquerda. À direita, o painel mostra o objetivo, as frentes, as etapas do plano, os agentes que de fato começaram e a revisão final. O Swarm requer **omp ≥ 19.8.14** e **Tern ≥ 1.0.4**. A extensão do omp vem com o plugin.
-
-Compare a mesma frente [quando o orquestrador recebe uma ressalva do juiz](docs/images/swarm-goal-flow-judge.png) e [quando ele inicia outra rodada](docs/images/swarm-goal-flow-replan.png).
-
-**Como ler o fluxo.** Cada trilha colorida representa uma frente de trabalho. Siga as setas do objetivo até a revisão final. Um ponto une as linhas; uma pequena ponte indica que elas se cruzam sem conexão. Os agentes aparecem sob a etapa em curso, com os subagentes recuados. O retorno tracejado em âmbar aguarda uma decisão do orquestrador. Quando ele pede nova rodada, a linha fica contínua. **R2** indica a segunda rodada.
-
-- Clique em uma etapa para ver as issues, as dependências, os agentes e o histórico de decisões. **Detalhes** ou `i` abre o resumo; `Esc` fecha. O painel não exibe prompts, caminhos nem o conteúdo dos resultados.
-- Arraste o mapa ou use a roda para deslocá-lo. Ajuste o zoom com `+` e `−` e clique na porcentagem para restaurar o enquadramento automático. Com o mapa em foco, `↑` / `↓` percorrem as etapas, `←` / `→` mudam de frente e `Home` / `End` vão ao objetivo ou à revisão final.
-- **Ativos**, **na fila** e **observados** contam agentes da execução, não etapas do plano. O painel conta também os agentes que só aparecem nos detalhes. Se faltarem dados, indica observação parcial; uma parada sem confirmação não é sucesso.
-- Prevalecem `task.maxConcurrency` e `task.maxRecursionDepth` do perfil do omp. Concorrência `0` não impõe teto; profundidade `0` desativa a recursão e um valor negativo não a limita. O plugin não força um máximo de seis, não altera esses ajustes nem deduz capacidade do número de threads. Quando o omp não expõe um limite, ele é desconhecido.
-
-**Onde funciona.** No desktop Linux local, o **React Flow** abre em um painel integrado do Tern à direita da CLI, sem tirar o foco dela. Isso funciona mesmo que você prefira abrir links no navegador padrão. Se mudar de painel durante a abertura, o plugin respeita sua escolha. O fluxo mostra **Aguardando o orquestrador** enquanto o omp inicia e acompanha o planejamento assim que recebe os primeiros dados. Não há limite de duração do planejamento enquanto as atualizações continuam.
-
-O serviço local lê apenas os quatro arquivos do visualizador e a projeção desta execução. Requer `/usr/bin/node` com `--permission`, `--allow-net` e `--allow-fs-read`. O pacote pronto não exige Bun, CDN nem navegador externo. O acesso é de leitura, pela interface de loopback, com autorização de uso único. Não compartilhe o endereço.
-
-**F5** no painel recarrega o React Flow e reconecta à mesma execução, inclusive enquanto o orquestrador inicia. O painel volta a mostrar o último estado recebido e acompanha as próximas atualizações. Se o Tern recarregar o plugin durante o trabalho, o painel já conectado mantém o endereço e a CLI. A nova instância tem 15 segundos para confirmar a mesma janela, o painel e a execução; sem confirmação, o serviço local encerra.
-
-**Recuperar o painel.** Depois que a CLI iniciou e foi confirmada, você pode fechar a aba do GitLab sem perder o fluxo. Fechar o gráfico também não interrompe o Swarm. Para abri-lo de novo, foque a CLI original e escolha **GitLab: Reabrir fluxo do Swarm** na paleta. O comando só aparece nessa CLI, com a execução autorizada e o gráfico fechado.
-
-Após 20 segundos sem atualizações, o gráfico conserva a última leitura até receber dados válidos. Se o serviço cair, o plugin tenta restabelecer a conexão uma vez no mesmo painel. Se não conseguir, feche apenas o gráfico e use o atalho na CLI. Quando falta o registro de uma versão anterior, o plugin só pode recuperar uma CLI local gerenciada se confirmar o vínculo da execução com o painel e o checkout. Sem autorização ou sem Node compatível, a CLI continua disponível. Após o encerramento, o relatório final fica na CLI.
-
-#### Comandos dos workers
-
-Cada comando de shell de um worker e de seus descendentes enxerga os próprios processos, a worktree atribuída, ferramentas do sistema e temporários privados. Sem isolamento, o comando não é executado no host. Tarefas de leitura não recebem permissão para editar a worktree. Se o canal privado que confirma essas permissões não puder ser criado nem em outro diretório temporário, o Swarm informa o problema antes de distribuir o trabalho.
-
-Mantenha o servidor de teste e a verificação no mesmo comando. Guarde o PID do filho que iniciou e encerre só esse processo. Se a porta estiver ocupada, escolha outra. O Swarm recusa comandos comuns de limpeza indiscriminada, como matar processos por nome ou limpar o Docker inteiro.
-
-A internet e o Docker local continuam disponíveis. Cada worktree tem um nome de projeto Compose próprio por padrão. O daemon Docker é compartilhado: use apenas contêineres criados para a tarefa, sem montar outras pastas nem remover volumes existentes. **É uma proteção contra acidentes, não uma barreira contra código hostil.** O Docker ainda pode acessar recursos do host.
-
-#### Como o Swarm decide se terminou
-
-O **orquestrador** lê as issues ou o MR e as regras do projeto, monta o plano com `swarm_plan` e distribui as etapas prontas com `task`. Aceitar um plano não inicia agentes. Se o plano mudar, só as etapas que ainda não começaram são trocadas.
-
-Os **agentes** fazem cada etapa e entregam o resultado. Um agente que cai é iniciado de novo, até três vezes.
-
-O **juiz** lê cada resultado e dá um parecer só para o orquestrador; o agente não fica sabendo. O que ele avalia depende do papel:
-
-- **Revisão de MR:** o Swarm revisa o código de outra pessoa. O juiz verifica, área por área, se o revisor fez a análise e se a conclusão se sustenta. Achar um defeito grave é bom trabalho. Não ter rodado testes não conta contra o revisor, porque a revisão é feita por leitura. As áreas são comportamento, quem chama, contratos, erros, segurança, concorrência, testes e padrões, e todas precisam de um revisor.
-- **Investigar e verificar:** o juiz avalia a análise, não o código que ela descreve. Dizer que a mudança está errada é o resultado da verificação, não uma falha dela.
-- **Implementar:** o juiz avalia se o trabalho foi terminado, se a abordagem está certa e se respeita a regra do projeto indicada pelo orquestrador.
-
-Quando o juiz aponta algo, ou quando o próprio agente relata um problema, o painel mostra **Aguarda decisão** e o orquestrador resolve com `swarm_decide`: **refazer**, explicando ao agente o que mudar, ou **aceitar**, com um motivo que vai para o relatório. As outras frentes continuam. Cada etapa tem até quatro rodadas; na última, o orquestrador termina o que falta e aceita. O juiz nunca bloqueia o Swarm: se ele não responder, a decisão também vai para o orquestrador.
-
-Durante o trabalho, o orquestrador recebe os avisos junto com os resultados dos agentes. Se estiver ocioso, recebe um único aviso com as pendências novas. Aceitar uma etapa ou pedir que seja refeita não deixa mensagens da rodada anterior na fila do chat.
-
-A **revisão final** é do orquestrador, com `swarm_finalize`:
-
-- Em issues, cada branch é isolada, com seus próprios commits. O plugin não compara o SHA de uma branch com o de outra. Ele faz um merge de teste das branches no Git, em arquivos temporários, e confere se alguma mudou depois de verificada.
-- Em MRs, ele lista os arquivos alterados que nenhum revisor leu.
-- Cada ponto em aberto é resolvido ou mantido com um motivo no relatório.
-
-O provedor do juiz recebe o identificador da etapa e o relato do agente. Em issues, recebe também o objetivo, os critérios e, para quem implementa, a regra do projeto. O plugin remove caminhos, trechos de código e credenciais reconhecíveis antes de enviar, e nunca envia o diff, os arquivos nem a conversa.
-
-Cancelar não desfaz edições nem permite retomar a execução cancelada. O plugin não faz commit, push, abertura de MR ou merge automaticamente.
-
-#### Várias issues de uma vez
-
-Na lista de issues, marque de 2 a 24 issues do mesmo projeto e inicie um Swarm só para todas:
-
-- `Space` marca ou desmarca a linha e desce para a próxima. Clicar no quadrado (`□` / `■`) marca sem mudar a seleção.
-- `a` marca ou desmarca todas as issues da página.
-- `Esc` limpa a busca; sem busca ativa, limpa as marcas.
-- Com duas marcas ou mais, o botão **Swarm N issues**, o item de menu **Swarm N marked issues**, `t` e `Shift+T` iniciam o Swarm. Com uma marca só, `t` e `Shift+T` trabalham naquela issue, como sempre.
-
-As marcas continuam quando você muda de página, busca, atualiza a lista ou abre uma issue. Quando o líder abre, só as issues admitidas perdem a marca; as retidas e as que já têm trabalho em andamento continuam marcadas. Se ninguém abrir ou você cancelar, as marcas ficam. Trocar de repositório ou host ou recarregar o plugin limpa as marcas.
-
-Depois da escolha dos modelos, o plugin consulta o GitLab antes de preparar o agente ou criar a primeira worktree. Das 2 a 24 issues marcadas, nenhuma, uma ou várias podem entrar no Swarm. Se nenhuma entrar, o aviso agrupa os números das issues por motivo. O plugin não abre agente, não cria worktree nem altera o quadro. Se só uma for admitida, ela continua no fluxo Swarm.
-
-Uma issue aberta pode entrar para investigação se os únicos vínculos forem menções em MRs já encerrados, sem MR de fechamento, MR aberto ou branch relacionada. Antes de implementar, o líder confere se a correção já está no `dev` ou em um MR anterior. Uma menção não comprova a correção. Evidência incompleta ou conflitante retém a issue; trabalho em andamento confirmado não é retomado nem duplicado.
-
-O líder agrupa as issues admitidas para implementação. Cada grupo tem branch e pasta próprias, `<checkout>.worktrees/issue-<menor número do grupo>`, e passa por investigação, implementação e verificação. Um MR de fechamento mesclado no `dev` do mesmo projeto é evidência provisória: a issue entra só para verificação, em uma worktree própria, em modo detached no `dev` recém-buscado. Isso não comprova a correção, não autoriza implementar e não altera o quadro.
-
-A atualização do quadro é opcional: só pode ocorrer no primeiro início confirmado de uma etapa de implementação, nunca ao abrir o líder, investigar ou verificar. A issue só muda para uma coluna **Fazendo** existente quando o destino é inequívoco e o estado anterior foi confirmado no mesmo quadro aplicável. A transição preserva outras labels e não cria labels nem colunas. Sem mapeamento verificado para uma coluna por status, com estado posterior ou se a transição não for segura, o quadro fica como está e o trabalho pode seguir.
-
-Cada frente mostra a evolução das etapas do grupo. O resumo do fluxo lista as dependências entre etapas, inclusive as verificações que aguardam outra frente.
-
-### Swarm em chats avulsos do omp
-
-A mesma extensão do Swarm pode ser ligada ao omp como plugin local para oferecer o comando `/swarm` em qualquer chat, fora do painel do Tern. Ao carregar este plugin Tern (inclusive logo após `tern plugin link` ou `tern plugin install`), o host executa uma vez `omp plugin link <pasta-do-plugin>/omp/swarm` e guarda o alvo no `kv`; se o `omp` não estiver no `PATH` ou o link falhar, rode manualmente:
-
-```sh
-omp plugin link ./omp/swarm
-```
-
-- `/swarm` (ou `/swarm on`) ativa o modo Swarm no checkout Git atual, na branch atual, sem criar worktree; o estado temporário fica em diretório privado e é removido ao sair.
-- Fora de um repositório Git, `/swarm` procura repositórios Git nos diretórios filhos diretos e cria em diretório temporário um workspace com um checkout por repositório (clones locais dos commits atuais, sem alterar os originais). O líder recebe no system prompt e na notificação os caminhos temporários, e os workers recebem o mesmo caminho na tarefa; tudo é removido em `/swarm off`.
-- `/swarm <pedido>` ativa e já envia o pedido. Você pode colar uma captura junto com o texto: o líder consegue ler a imagem antes de planejar e os agentes da tarefa podem consultá-la sem acesso à sua pasta de anexos.
-- Em um chat local do Tern no desktop Linux, o **fluxo do Swarm** abre ao lado do chat, inclusive com checkouts temporários. O foco continua na CLI. Fechar o painel não cancela o trabalho; para abri-lo de novo, use **GitLab: Reabrir fluxo do Swarm** na paleta do chat. Fora do Tern ou sem o visualizador, o modo continua na CLI.
-- `/swarm off` (ou `/swarm` de novo) encerra o modo e libera o visualizador. Guarde antes as mudanças que quiser manter nos checkouts temporários.
-- Precisa de um repositório Git no diretório atual ou em um diretório filho direto; dentro de um repositório, recusa HEAD destacado. Também recusa entrar com modos plan, vibe, precise ou goal ativos.
-- O líder recebe as instruções do Swarm no system prompt a cada turno e os workers compartilham o checkout (ou workspace temporário), com um escritor por vez. Não faz commit, push, MR, comentário, aprovação ou merge sem pedido.
-- Sem as flags do painel (`--swarm-state`, `--swarm-launch`, `--swarm-issues` etc.), a extensão fica inerte em chats normais: não bloqueia ferramentas nem mostra erro. O fluxo Swarm lançado pelo painel Tern continua igual.
-
-Limites:
-
-- Precisa do omp. Com outro agente, nada inicia e as marcas ficam.
-- O plano admite até 72 etapas no fluxo com triagem e 24 para uma issue isolada ou um MR. Esses números não limitam a quantidade de agentes simultâneos. O painel detalha até 128 tentativas físicas e indica o que ficou de fora quando a projeção atinge o limite de 192 KiB.
-- Cada worker atua na pasta do próprio grupo. A autorização para editar é da etapa de implementação em andamento e não passa de uma frente a outra.
-
-Ainda no omp, o plugin lista skills instaladas (`omp skill list --json`, honrando `--profile` do comando do agente quando houver) e uma chamada local ao `@smol` pode escolher até quatro. O prompt de trabalho inclui perto do topo `Before anything else, read and follow these skills: skill://…` (keyword de modo, se houver, vem antes). Se essa chamada não devolver ids instalados, entram as skills padrão que existirem no catálogo (issues: `systematic-debugging` e `test-driven-development`; MRs: `requesting-code-review`); sem nenhuma, a linha some. Em issues a mesma chamada pode propor a branch (`fix|feat|chore|docs|refactor`/`slug`); em MRs só skills.
-
-Todo prompt de trabalho montado pelo plugin (issue/MR, líderes do Swarm e o prompt multi-issue) traz também a referência do `glab` CLI gerada a partir do binário instalado (`plugin/lib/glab_cli_docs.luau`): comandos de MR, issue, CI, pipeline, API e repositório com uso, flags e descrição curta, receitas do fluxo de revisão (por exemplo `glab mr note draft create` e `glab mr note draft publish <iid> --repo <repo> -m "resumo" --reviewer-state requested_changes`) e a instrução de rodar `glab <comando> --help` para o help completo. Workers do Swarm recebem a referência somente leitura permitida pelo broker (`omp/swarm/logic/glab_cli_docs.ts`) e podem rodar `glab help <comando>` pelo broker para ler a documentação de qualquer comando. Depois de atualizar o `glab`, regenere com `python3 scripts/generate-glab-cli-docs.py`.
-
-**Privacidade:** título e descrição (só o que o painel já carregou, truncados) e a lista de skills candidatas **não** entram no prompt do agente. São fornecidos pela entrada padrão ao `omp` local, que os envia ao provedor configurado para `@smol` (respeitando `--profile`). Com várias issues entram só os títulos, sem descrição. Notas de projeto usam outra chamada a `@smol` só com fatos do repositório, sem texto do GitLab. O visualizador local não muda esse envio.
-
-A posição do agente segue a preferência do Tern. O bloco **Preparing agent** mostra o progresso em uma constelação ASCII animada pelo host (estrelas = etapas); o agente só abre depois que a animação chega na última estrela (Checkout e cada etapa ≥1 s, chegada do Agent ~0,8 s; nenhuma estrela começa pronta). Fechar o bloco cancela e nenhum agente abre. Em `Shift+T`, o prompt também pede resposta no idioma do Tern.
-
-## Worktrees e checkouts
-
-- **Rascunho e Work comum de issue (sem Swarm):** `<checkout>.worktrees/issue-<iid>`. Uma worktree nova parte da branch padrão do GitLab após `git fetch` (se o fetch falhar, usa a ref remota já local e avisa no prompt de trabalho).
-- **Gitflow só para worktrees de issues do plugin em modo Swarm:** a base de toda worktree nova é o `dev` remoto verificado do projeto, nunca PRD nem a branch padrão como alternativa. Se não der para verificar `dev`, o Swarm para sem alterar worktrees existentes. A verificação sem implementação exige `dev` recém-buscado e uma worktree detached separada.
-- **Branch (só worktree nova):**
-  - `t`, agente não-omp, ou slug inválido/ausente do prep → `issue/<iid>`.
-  - `Shift+T` com omp e slug válido (`fix|feat|chore|docs|refactor` + slug `a-z0-9`/hífens simples, 3–40 chars) → essa branch; se o nome já existir no repositório, tenta o mesmo slug com sufixo `-<iid>` (ainda ≤40), senão `issue/<iid>`.
-  - Worktree de implementação **já registrada** neste checkout: quando aceita, é reutilizada na branch atual, mesmo com outro slug do prep ou com `t`. HEAD detached e a branch padrão não servem para esse reúso; no Swarm, branches de produção também não servem. O plugin não redefine nem troca a branch para forçar o reúso.
-- **Falha ao preparar a worktree:** o aviso identifica a issue e a etapa que falhou, sem expor caminhos nem a saída do Git. Se o Git não conseguiu gravar um arquivo, confira o espaço disponível e as permissões no local do checkout antes de tentar de novo.
-- **MRs:** checkout do projeto (pode ser o do painel), sem nova worktree; a revisão usa a base e o head do MR, não a regra `dev` das issues Swarm.
-- **Localização:** o plugin respeita o caminho escolhido e o diretório do painel. Depois procura um checkout persistente nos recentes, em outros painéis e numa busca limitada na pasta pessoal, antes de recorrer ao cache. Valida o host e o projeto do remote; um caminho fora do painel pode exigir confirmação. Uma busca incompleta não autoriza trocar o checkout lembrado.
-- **Cache privado:** sem checkout local escolhido, o plugin pode reutilizar um clone conhecido ou clonar o histórico completo em `~/.tern-glab/managed/<id>/repo`, com as worktrees em `repo.worktrees/` ao lado. Se faltar espaço, cota ou permissão, corrija o problema ou escolha um checkout local; não há novo clone em `/tmp`. Se um clone temporário anterior estiver limpo e verificado, o Git pode aproveitar objetos locais para baixar menos dados. A nova cópia é independente. O plugin **não apaga o clone antigo**.
-- **Clones demorados:** o painel mostra a etapa, o tempo decorrido e o progresso informado pelo Git. O clone pode durar mais de 10 minutos: só é interrompido por inatividade após 10 minutos sem progresso. **Cancel clone** cancela a tentativa sem desmarcar as issues. Se houver uma falha, o motivo fica no painel até você dispensar o aviso, trocar de projeto ou tentar de novo. A nova tentativa é manual.
-
-### Quando o cache pode ser removido
-
-Com o plugin ativo, o host verifica uma unidade registrada por vez, em segundo plano e sem buscar dados na rede. Só pode remover o clone **após mais de 48 horas de inatividade**. Conta o horário mais recente entre o último uso confirmado e as modificações de toda a unidade, inclusive arquivos aninhados, metadados Git e todas as worktrees. Consultar o cache não reinicia o prazo. Com 48 horas exatas, ele fica.
-
-Uma sessão aberta, pendente ou sem encerramento confirmado protege a unidade, mesmo após reiniciar o Tern. Alterações locais, arquivos ignorados ou não rastreados, stash, histórico sem publicação comprovada, links e dúvidas sobre propriedade ou datas também impedem a limpeza. Clones anteriores ao registro de uso e publicação não passam a ser elegíveis com um novo fetch. Se o sistema não oferecer as verificações necessárias de montagem e movimentação sem cópia, o cache permanece. Não conte com a limpeza para liberar espaço imediatamente.
-
-Se a limpeza for interrompida, o plugin não a retoma nem inicia o agente na unidade afetada. Use outro checkout persistente. Antes de qualquer limpeza manual, encerre as sessões e confirme que ninguém está usando o clone. Faça uma cópia do que restou em `~/.tern-glab/managed/` e, se houver quarentena, em `~/.tern-glab/control/`. Confira as worktrees, branches, stash e reflogs; exporte commits e copie também arquivos locais e ignorados para fora do cache. Só remova a unidade identificada depois de verificar a recuperação. Não apague o cache inteiro nem o clone temporário antigo por causa desse aviso.
-
-## Skill do painel
-
-Para agentes que precisam ver o painel aberto, instale a skill `gitlab-panel` no diretório de skills compartilhado:
-
-```sh
-cp -r skills/gitlab-panel ~/.agents/skills/gitlab-panel
-```
-
-Rode a partir do diretório instalado do plugin ou de um clone. Alguns agentes usam outro diretório de skills; copie a pasta para lá.
-
-Limitação: a skill descreve onde ler `kv.json` (instalado vs headless) e o fallback pela interface, mas **agentes de terceiros** consumindo o painel ainda não foram verificados de ponta a ponta. Se a skill não conseguir ler o painel, use `tern capture` no painel GitLab ativo (ou `tern ctl --control <socket> tree` / `state` no serve headless), ou abra uma issue em https://github.com/Seljuke/tern-glab-tui/issues.
-
-## Configuração
-
-Altere as opções interativamente com `,` (host entre os configurados no `glab`, layout de diff, quebra de linha, visibilidade de notas de sistema e intervalo de auto-refresh).
-
-Variáveis de ambiente opcionais no host daemon:
-
-- `TERN_GLAB_HOST`: hostname preferido entre os configurados no `glab`.
-- `TERN_GLAB_PIN_PROJECT` / `TERN_GLAB_PIN_PROJECT_ID`: restringe o plugin a um único projeto (caminho e, opcionalmente, ID numérico).
-- `TERN_GLAB_DISABLE_RECENTS=1`: desativa as sugestões de repositórios recentes.
-- `TERN_GLAB_DISABLE_OMP_SWARM_INSTALL=1`: não tenta instalar o comando `/swarm` no omp ao carregar o plugin Tern.
-
-## Diagnóstico
-
-- **"No configured glab host found"** ou **"glab CLI not found"**: autentique com `glab auth login --hostname gitlab.example.com` e recarregue o plugin com `tern plugin reload <id>`, usando o ID exibido por `tern plugin list`.
-- **`tern plugin list` sem `ready`**: recarregue com `tern plugin reload <id>` e confira se o Tern é 0.9.51 ou mais recente.
-- **Seletor de modelo só com "Use default model"**: a lista de modelos não pôde ser carregada; o lançamento continua com o modelo padrão, sem erro.
-- **Checkout temporário sumiu**: ele é criado em diretório temporário e pode desaparecer ao reiniciar; salve o trabalho não enviado.
-- **Prompt sem a linha de skills**: agente não-omp, listagem/`@smol` de prep sem ids instalados, ou nenhuma skill padrão presente no catálogo; o lançamento segue.
-- **"… exists but is not a registered worktree of this checkout"**: a pasta `issue-<iid>` existe, mas não é worktree registrada deste checkout. Use-a direto no agente, ou salve o trabalho e faça `git worktree remove <pasta>` (ou apague se não for worktree git).
-
-## Desenvolvimento local
-
-Vincule o checkout a partir da raiz do repositório:
-
-```sh
-tern plugin link .
-tern plugin list
-```
-
-Depois de editar, recarregue com `tern plugin reload tern-glab-tui` e confira em `tern plugin list` o status `ready`, sem problemas.
-
-### Testes E2E isolados
-
-O harness usa um servidor GitLab mock em loopback e agentes falsos, sem depender de credenciais ou instâncias reais. Requer Tern, Bash, Git, Python 3, `curl` e `jq` disponíveis no `PATH`. O grupo `54-56`, incluído na execução padrão (`all`), também requer `bun` no `PATH` ou `BUN_BIN` com o caminho absoluto do executável. Execute a partir da raiz do repositório:
+- **Launch:** Choose **Swarm** in Work/Review for a single issue or MR review, or mark 2–24 issues in the Issues list and start **Swarm N issues** (or `t` / `Shift+T` with 2+ marks). Requires `omp` `>= 19.8.14` and Tern `>= 1.0.4`; always opens in a new tab with the bundled extension (`omp/swarm/`). With another agent, nothing starts and marks remain.
+- **Viewer:** On a local Linux desktop, the read-only React Flow viewer docks beside the CLI without taking focus. It shows the goal, fronts, plan stages, actual agents, and final review. Click a stage for issues, dependencies, agents, and decision history (`Details` or `i`; `Esc` closes). Drag or scroll to pan, `+` / `−` zoom, click the percentage to refit; with the map focused, `↑` / `↓` move stages, `←` / `→` change fronts, `Home` / `End` jump to goal or final review. `F5` reloads and reconnects. Closing the GitLab pane or viewer does not stop the run; reopen the viewer from that CLI's palette while the run is live. The local service reads only the four viewer files and this run's projection, uses a single-use loopback authorization, and requires `/usr/bin/node` with `--permission`, `--allow-net`, and `--allow-fs-read`.
+- **Decisions:** The orchestrator leads, plans with `swarm_plan`, and delegates stages with `task`; accepting a plan starts no agents, and replacing a plan swaps only stages that have not started. Workers deliver results (a crashed agent is restarted up to three times). A judge reads each result and advises only the lead; the lead answers `swarm_decide` with `redo` (with instructions) or `accept` (with a reason for the report). Each stage gets at most four rounds; the judge never blocks or pauses the run. The final review uses `swarm_finalize` and resolves or keeps every open point with a reason. MR review divides the change by review area; every area needs a reviewer. Multi-issue runs run a preflight before worktrees and may hold issues, admit verify-only work, or stop with a grouped notice; a board transition occurs only on a confirmed first implementation start with an unambiguous existing column mapping. The plugin never commits, pushes, opens MRs, or merges automatically.
+- **Worker isolation:** Each worker shell command and its descendants see their own processes, assigned worktree, system tools, and private temporaries under Linux PID and mount namespaces via Bubblewrap; read-only tasks cannot edit the worktree. Network and local Docker stay available with a per-worktree Compose project name; this guards against accidents, not hostile code with Docker access.
+- **Standalone `/swarm` chats:** The same extension is an omp plugin (`omp plugin link ./omp/swarm`; the Tern host links it once on load unless `TERN_GLAB_DISABLE_OMP_SWARM_INSTALL=1`). `/swarm` or `/swarm on` arms Swarm in the current checkout and branch without a worktree; `/swarm <request>` also sends the request (an attached image is readable by the lead before planning); `/swarm off` (or `/swarm` while active) closes it and removes private state. Outside a Git repository, it discovers direct-child repositories and builds a temporary workspace with one local clone per repository, leaving originals untouched. It refuses detached HEAD inside a repository, a directory with no repository in itself or its direct children, and active plan/vibe/precise/goal modes. Without panel launch flags, the extension stays dormant in normal chats. In a local Tern chat on Linux, the viewer can dock beside the chat as well.
+
+### Managed Checkouts & Panel Publication
+
+- **Managed clones:** Without a local checkout, the plugin can reuse a known checkout or clone full history into `~/.tern-glab/managed/<id>/repo`, with worktrees in `repo.worktrees/` beside it. It never creates a new temporary clone as fallback. A slow clone shows phase, elapsed time, and Git progress; it is interrupted only after 10 minutes without progress, and **Cancel clone** keeps marks intact.
+- **Cleanup safeguards:** While the plugin is active, the host checks one registered unit per background round without network access. A clone is removable only after more than 48 hours since the newest real-use marker or modification anywhere in the unit (including Git metadata and linked worktrees). Open, pending, or unconfirmed sessions protect the unit across restarts. Local changes, ignored or untracked files, stash, unpublished history, links, and ownership or date doubts also prevent removal. Interrupted cleanup fences the unit and is never resumed automatically; export any work and follow the manual recovery guidance before removing anything by hand.
+- **Panel state:** Each open GitLab pane publishes its current list or item and state/scope filters to the `panels` entry in `kv.json` (installed: `$XDG_STATE_HOME/tern/plugin-data/tern-glab-tui/kv.json` or `$TERN_CONFIG_DIR`; headless `tern serve` runs use a private temporary directory). No tokens, titles, bodies, working directory, or free-text search are published. Install the bundled skill with `cp -r skills/gitlab-panel ~/.agents/skills/gitlab-panel` (or your agent's skills directory); it reads `kv.json` and falls back to `tern capture --surfaces`. Third-party agent consumption is not yet verified end-to-end.
+
+### Keyboard Shortcuts
+
+#### MR List
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move selection |
+| `Enter` / `o` | Open selected MR |
+| `/` | Focus search input (`Enter` submits, `Esc` blurs / clears) |
+| `g` | Open repository / group switcher |
+| `1`–`4` | Switch MR state (`Open`, `Merged`, `Closed`, `All`) |
+| `[` / `]` | Previous / next page |
+| `r` | Refresh list |
+| `,` | Open settings |
+| `Tab` / `Shift+Tab` | Switch section (`Merge Requests`, `Pipelines`, `Issues`) |
+| `l` | Filter by labels (include / exclude with `:not`) |
+| `f` | Open MR filters (author, assignee, reviewer, milestone, source/target branch, Draft/Ready) |
+| `t` / `Shift+T` | Review selected MR with the agent (draft / Work with mode and model pickers) |
+
+#### MR Detail
+
+| Key | Action |
+| --- | --- |
+| `Esc` / `Backspace` | Back to MR list |
+| `1`–`4` or `Tab` / `Shift+Tab` | Switch tabs (`Overview`, `Changes`, `Commits`, `Pipelines`) |
+| `a` | Approve / remove approval |
+| `c` | New comment (`Overview`) or inline diff comment (`Changes`) |
+| `m` | Open Merge dialog |
+| `d` | Toggle Draft / Ready |
+| `Shift+X` | Close / Reopen MR (with confirmation) |
+| `y` | Copy MR URL |
+| `Shift+B` | Open MR in browser (bypasses link router) |
+| `r` | Refresh MR detail |
+| `s` / `u` | Toggle system notes / unresolved-only (`Overview`) |
+| `v` / `w` / `f` | Cycle diff layout / toggle wrap / toggle all-files (`Changes`) |
+| `j` / `k` | Navigate files (`Changes`), commits (`Commits`), or jobs (`Pipelines`) |
+| `Enter` / `l` | Open job log drawer (`Pipelines`) |
+| `p` | Play selected manual job (`Pipelines`) |
+| `t` / `Shift+T` | Review MR with the agent (draft / Work with mode and model pickers) |
+| `,` | Open settings |
+
+#### Issues List
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move selection |
+| `Enter` / `o` | Open selected issue |
+| `/` | Focus search input (`Enter` submits, `Esc` clears) |
+| `l` | Open label filter picker (include / exclude with `:not`) |
+| `n` | New issue |
+| `1`–`3` | Switch issue state (`Open`, `Closed`, `All`) |
+| `Space` | Mark / unmark the selected issue and move to the next row |
+| `a` | Mark / unmark all issues on the page |
+| `[` / `]` | Previous / next page |
+| `r` | Refresh list |
+| `g` | Open repository / group switcher |
+| `Tab` / `Shift+Tab` | Switch section (`Merge Requests`, `Pipelines`, `Issues`) |
+| `t` / `Shift+T` | Work on the selected issue with the agent (with 2+ marks, start a Swarm) |
+| `Esc` | Clear search, then clear marks |
+| `,` | Open settings |
+
+#### Issue Detail
+
+| Key | Action |
+| --- | --- |
+| `Esc` / `Backspace` | Back to issue list |
+| `c` | New comment |
+| `Shift+X` | Close / Reopen issue (with confirmation) |
+| `s` | Toggle system notes |
+| `t` / `Shift+T` | Work on the issue with the agent (draft / Work with mode and model pickers) |
+| `y` | Copy issue URL |
+| `Shift+B` | Open issue in browser (bypasses link router) |
+| `r` | Refresh issue detail |
+| `,` | Open settings |
+
+#### Pipelines List
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↓` / `↑` | Move selection |
+| `Enter` / `o` | Open selected pipeline |
+| `/` | Focus ref filter input |
+| `n` | Run pipeline |
+| `1`–`5` | Switch pipeline status (`All`, `Running`, `Passed`, `Failed`, `Manual`) |
+| `[` / `]` | Previous / next page |
+| `r` | Refresh list |
+| `g` | Open repository / group switcher |
+| `Tab` / `Shift+Tab` | Switch section (`Merge Requests`, `Pipelines`, `Issues`) |
+| `Esc` | Clear ref filter |
+| `,` | Open settings |
+
+#### Pipeline Detail
+
+| Key | Action |
+| --- | --- |
+| `Esc` / `Backspace` | Back to pipelines list |
+| `j` / `k` or `↓` / `↑` | Navigate jobs |
+| `Enter` / `l` | Open job log drawer |
+| `p` | Play selected manual job |
+| `Shift+R` | Retry pipeline |
+| `Shift+X` | Cancel pipeline (with confirmation) |
+| `y` | Copy pipeline URL |
+| `Shift+B` | Open pipeline in browser (bypasses link router) |
+| `r` | Refresh pipeline detail |
+| `,` | Open settings |
+
+#### Agent & Swarm
+
+| Key | Action |
+| --- | --- |
+| `t` | Open the default agent with an unsent draft (`Work on <url> ` issue, `Review <url> ` MR); with 2+ marked issues, start a Swarm |
+| `Shift+T` | Work/Review with the agent (omp: execution mode, then model; issue: `issue-<iid>` worktree); with 2+ marked issues, start a Swarm |
+| `Space` / `a` | Mark one issue / all issues on the page (Issues list) |
+| `Esc` | Cancel the execution-mode or model picker; dismiss an overlay |
+
+#### Overlays & Editors
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+Enter` / `Cmd+Enter` | Submit comment, reply, or inline comment |
+| `Ctrl+L` | Open line picker inside inline diff comment drawer |
+| `Ctrl+Z` / `Cmd+Z` | Undo in comment/search editors |
+| `Esc` | Close open dropdown first, else close overlay (preserving dirty comment drafts) |
+
+## Configuration
+
+Settings can be changed interactively with `,` (host selection among configured `glab` hosts, diff layout, wrap, default system notes visibility, and auto-refresh interval).
+
+Optional environment variables on the host daemon:
+
+- `TERN_GLAB_HOST` — preferred default configured `glab` hostname.
+- `TERN_GLAB_PIN_PROJECT` / `TERN_GLAB_PIN_PROJECT_ID` — restrict the plugin to a single project path (and optional numeric ID) for safety/testing.
+- `TERN_GLAB_DISABLE_RECENTS=1` — disable reading `~/.cache/glab-tui/recent_*.json` suggestions.
+- `TERN_GLAB_DISABLE_OMP_SWARM_INSTALL=1` — skip the one-time `omp plugin link` for the standalone `/swarm` command when the Tern plugin loads.
+
+## Development & Testing
+
+The repository includes an isolated desktop-control end-to-end test suite backed by a stdlib Python loopback mock GitLab server (`tests/mock_gitlab.py`). It runs in a temporary sandbox under `/tmp` and never modifies your Tern config, daemon, or live GitLab instances.
 
 ```sh
 bash scripts/test-e2e.sh
 ```
 
-No Linux, os testes usam `tern serve`, sem janela visível; no macOS, abrem uma janela isolada com endpoint de controle próprio. O harness isola `HOME`, os diretórios XDG, a configuração do Git e os dados do Tern em uma sandbox temporária.
+Requires `tern`, Bash, Git, `python3`, `curl`, and `jq` in `PATH`. On Linux the suite runs headless via `tern serve`; on macOS it opens an isolated window with its own control endpoint. The harness isolates `HOME`, XDG directories, Git config, and Tern data in a temporary sandbox. `E2E_GROUPS=54-56` (included in `all`) also requires `bun` in `PATH` or `BUN_BIN` with an absolute path.
 
-Para investigar apenas um grupo, use `E2E_GROUPS`:
+Select one group with `E2E_GROUPS`:
 
-| Valor | Cobertura |
+| Value | Coverage |
 | --- | --- |
-| `all` (padrão) | Todos os cenários |
-| `22-26` | Rascunhos e prompts de agentes, troca de agente e segurança dos lançamentos |
-| `27-31` | Descoberta e clone de checkouts, falhas e publicação/captura do painel |
-| `32-33` | Modo/modelo, skills, worktree/branch de issue, cancelamento, expiração (cenários 32–34), troca de `agent_command`, catálogo indisponível |
-| `53` | Regressão focada: recusa tardia do Swarm mantém o painel apto a tentar de novo após restaurar a extensão |
-| `54-56` | Triagem do Swarm, verificação sem implementação em `dev`, retentativa e transição de quadro |
+| `all` (default) | Every scenario |
+| `1-21` | Core MR browsing, diff, comments, approvals, links, and pipeline jobs |
+| `issues` | Issues tab fixes |
+| `22-26` | Agent drafts and prompts, agent switching, launch safety |
+| `27-31` | Checkout discovery and clone, failures, panel publication and capture |
+| `32-33` | Execution mode/model, skills, issue worktree/branch, cancellation, expiry (scenarios 32–34), `agent_command` change, unavailable catalog |
+| `40` | Swarm observer ownership, streaming, and expiry |
+| `41-48` | Swarm launch, argv, prompt, quoting, and install |
+| `49-52` | Multi-issue Swarm launch |
+| `53` | Focused regression: late Swarm refusal keeps the panel able to retry after restoring the extension |
+| `54-56` | Swarm preflight/triage, verify-only admission in `dev`, retry, and board transition |
 
 ```sh
 E2E_GROUPS=32-33 bash scripts/test-e2e.sh
 ```
 
-Para preservar a sandbox e as capturas após a execução, use `E2E_KEEP_SANDBOX=1`; o harness informa o caminho da sandbox. `TERN_BIN` permite escolher outro executável do Tern.
+Use `E2E_KEEP_SANDBOX=1` to preserve the sandbox and captures after a run; the harness prints the sandbox path. `TERN_BIN` selects another Tern executable.
 
-**Cuidado:** em comandos manuais de automação, use sempre `tern ctl --control <socket-da-sandbox> ...`. Sem `--control`, o comando atua na janela real do usuário. Para consultar a API, use `tern docs`; não passe `--help` aos subcomandos de `tern ctl`, pois ele pode ser interpretado como um valor de configuração.
+Additional checks:
 
-### Fluxo do Swarm no desktop Linux
+- Pure multi-issue and Swarm state checks: `bash scripts/test-multi-issue-pure.sh`.
+- Managed checkout checks: `TMPDIR=/var/tmp bash tests/managed_checkout_check/run.sh leases` (also `disposal` and `cleanup`).
+- Extension unit tests: `omp/swarm/logic/*.test.ts`.
+- Swarm GUI test: `bash scripts/test-swarm-goal-gui.sh` runs the real Tern desktop on a private Linux virtual output (Tern 1.0.6+, `weston` with Pixman, `/usr/bin/dbus-daemon`, Git, Bash, Python 3 with Pillow, Bun, and the Node permissions above). Set `SWARM_TEST_ZOD` to `@oh-my-pi/omptype`'s `src/zod.ts`, `TERN_BIN` / `BUN_BIN` to select executables, and optionally `SWARM_GUI_EVIDENCE` to a private `0700` directory for captures and diagnostics. `SWARM_GUI_CASE` selects a case (`eight`, `chat`, `standalone`, `standalone-external`, and others). It never calls GitLab, models, or real agents.
 
-O teste gráfico usa o desktop real do Tern (1.0.6 ou posterior), daemon e WebKitGTK em um compositor Weston privado, sem acessar sua sessão. São necessários o Node com as permissões descritas acima, `weston` com Pixman, `/usr/bin/dbus-daemon`, Git, Bash, Python 3 com Pillow e Bun para executar o SDK de teste. `tern serve` sozinho não comprova o funcionamento do navegador. Para testar apenas o início lento com oito issues e cinco agentes ativos, defina `SWARM_GUI_CASE=eight`.
+## Project Layout
 
-Use `SWARM_GUI_CASE=chat` para testar `/swarm` em um chat avulso. Os cenários `standalone` e `standalone-external` testam outra situação: a abertura pelo painel do GitLab no Tern sem daemon.
-
-Para testar o código-fonte, primeiro [compile o visualizador](#instalar). Para testar um pacote pronto, defina `SWARM_GUI_PACKAGE` com o caminho absoluto para a pasta extraída que contém `plugin.toml`. Da raiz do checkout:
-
-```sh
-SWARM_TEST_ZOD=/caminho/para/omptype/src/zod.ts \
-SWARM_GUI_EVIDENCE="$(mktemp -d)" \
-bash scripts/test-swarm-goal-gui.sh
+```text
+plugin.toml                 # Tern plugin manifest (schema 1)
+plugin/
+  host.luau                 # Host-half block lifecycle, async isolation, mutations, timers
+  window.luau               # Window-half palette command, agent launch, GitLab link router
+  styles.css                # Scoped theme-variable CSS
+  lib/
+    auth.luau               # Trusted glab host profiles, RAM token cache, git detection
+    gitlab.luau             # GitLab REST API v4 client over tern.fetch
+    graphql.luau            # Fixed GitLab GraphQL operations with trust and pin checks
+    state.luau              # Pure state model, node IDs, keyboard/event dispatcher, prompts
+    view_list.luau          # Shared chrome + MR List TSP view
+    view_detail.luau        # MR Detail TSP view (Overview, Changes, Commits, Pipelines)
+    view_pipelines.luau     # Repo Pipelines list & detail TSP view
+    view_issues.luau        # Issues list & detail TSP view (+ multi-issue marks)
+    view_overlays.luau      # Modals & drawers (comment, inline diff, merge, job log, settings)
+    view_loading.luau       # Agent-launch loading block
+    diff.luau               # Unified diff hunk parser & context snippet builder
+    url.luau                # URL/remote parsing, Markdown image neutralization, UTC age
+    utf16.luau              # UTF-16 offset helpers for Tern native editors
+    issue_worktree.luau     # Issue worktree create/reuse and verify-only checkout
+    managed_checkout.luau   # Managed clones, registry, leases, publication
+    swarm_preflight.luau    # Pure multi-issue preflight classification
+    swarm_board.luau        # Pure board transition selection
+    goal_viewer.luau        # Restricted local viewer service lifecycle
+    goal_dock.luau          # Window Browser dock, CLI focus and explicit reopen
+omp/swarm/
+  index.ts                  # omp extension: single/multi-issue and MR-review Swarm
+  logic/                    # Plan, worktrees, path guards, judge, mailbox, finalize
+  viewer/                   # React Flow viewer, restricted service and offline dist/
+skills/
+  gitlab-panel/
+    SKILL.md                # Agent skill: read the open GitLab panel from kv.json
+scripts/
+  test-e2e.sh               # Isolated sandbox E2E harness
+  test-multi-issue-pure.sh  # Pure multi-issue Luau checks
+  test-swarm-goal-gui.sh    # Private Tern desktop Swarm GUI check
+  generate-glab-cli-docs.py # Regenerate the glab CLI reference
+tests/
+  mock_gitlab.py            # Loopback mock GitLab v4 server
 ```
 
-`SWARM_TEST_ZOD` aponta para o módulo de schemas de uma cópia isolada de `@oh-my-pi/omptype`. `TERN_BIN` e `BUN_BIN` selecionam os executáveis. `SWARM_GUI_EVIDENCE` é opcional; use o caminho absoluto de uma pasta privada vazia (permissão `0700`) para guardar medições, capturas e registros de diagnóstico sem dados sensíveis. Com `SWARM_GUI_FRAMES=1`, o teste também grava uma sequência de imagens durante uma revisão recusada. Não há chamadas ao GitLab, modelos ou agentes reais.
+See [AGENTS.md](AGENTS.md) for the full module list and invariants.
 
-## Licença
+## License
 
-MIT. Veja [LICENSE](LICENSE).
-
-## Problemas
-
-Abra uma issue no repositório: https://github.com/Seljuke/tern-glab-tui/issues
-
+MIT. See [LICENSE](LICENSE).
